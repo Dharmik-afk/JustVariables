@@ -1,0 +1,601 @@
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <vector>
+
+import jv;
+
+namespace {
+
+int g_failures = 0;
+
+void fail(const std::string &msg, int line) {
+	std::cerr << "FAIL (line " << line << "): " << msg << "\n";
+	++g_failures;
+}
+
+#define CHECK(cond)                                                            \
+	do {                                                                       \
+		if (!(cond)) {                                                         \
+			fail("Check failed: " #cond, __LINE__);                            \
+		}                                                                      \
+	} while (0)
+
+struct ScopedTempDir {
+	std::filesystem::path path;
+
+	explicit ScopedTempDir(const std::string &tag) {
+		static int counter = 0;
+		path = std::filesystem::temp_directory_path() /
+			("jv_test_" + tag + "_" + std::to_string(getpid()) + "_" +
+				std::to_string(counter++));
+		std::filesystem::remove_all(path);
+		std::filesystem::create_directories(path);
+	}
+
+	~ScopedTempDir() {
+		std::error_code ec;
+		std::filesystem::remove_all(path, ec);
+	}
+
+	ScopedTempDir(const ScopedTempDir &) = delete;
+	ScopedTempDir &operator=(const ScopedTempDir &) = delete;
+};
+
+void writeTextFile(const std::filesystem::path &p, std::string_view content) {
+	std::filesystem::create_directories(p.parent_path());
+	std::ofstream out(p, std::ios::binary);
+	out.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+jv::Document parseOk(std::string_view src, const jv::EvalOptions &opts = {}) {
+	auto res = jv::parseString(src, "<test>", opts);
+	if (!res) {
+		fail("Expected success but got error:\n" + res.error().format(),
+			__LINE__);
+		return {};
+	}
+	return *res;
+}
+
+void expectErr(std::string_view src, std::string_view expectedCategory,
+	std::string_view expectedSubstr, int line,
+	const jv::EvalOptions &opts = {}) {
+	auto res = jv::parseString(src, "<test>", opts);
+	if (res.has_value()) {
+		fail("Expected error containing '" + std::string(expectedSubstr) +
+				"' for input:\n" + std::string(src),
+			line);
+		return;
+	}
+	const std::string formatted = res.error().format();
+	if (!expectedCategory.empty() && !res.error().diagnostics.empty() &&
+		res.error().diagnostics.front().category != expectedCategory) {
+		fail("Expected category '" + std::string(expectedCategory) +
+				"' but got '" + res.error().diagnostics.front().category +
+				"' (" + formatted + ")",
+			line);
+		return;
+	}
+	if (!expectedSubstr.empty() &&
+		formatted.find(expectedSubstr) == std::string::npos) {
+		fail("Expected substring '" + std::string(expectedSubstr) + "' in:\n" +
+				formatted,
+			line);
+	}
+}
+
+#define EXPECT_ERR(src, cat, substr) expectErr(src, cat, substr, __LINE__)
+
+void testUtf8BomLineEndingsAndControls() {
+	// Leading BOM stripped cleanly
+	{
+		std::string src = "\xEF\xBB\xBF"
+						  "x = 42\r\n"
+						  "y = \"hi\tthere\"\r\n";
+		auto doc = parseOk(src);
+		CHECK(doc.find("x")->asInt() == 42);
+		CHECK(doc.find("y")->asString() == "hi\tthere");
+	}
+
+	// Non-leading BOM outside string rejected
+	EXPECT_ERR("x = 1\n\xEF\xBB\xBFy = 2\n", "Encoding / Lexical", "");
+
+	// Bare CR rejected
+	EXPECT_ERR("x = 1\ry = 2\n", "Encoding / Lexical", "carriage return");
+
+	// Invalid UTF-8 rejected
+	EXPECT_ERR("x = \"\xFF\"\n", "Encoding / Lexical", "UTF-8");
+	// UTF-16 surrogate in raw UTF-8 (U+D800 = ED A0 80)
+	EXPECT_ERR("x = \"\xED\xA0\x80\"\n", "Encoding / Lexical", "UTF-8");
+	// Overlong encoding (0xC0 0xAF)
+	EXPECT_ERR("x = \"\xC0\xAF\"\n", "Encoding / Lexical", "UTF-8");
+
+	// Unescaped NUL / control char inside string or comment rejected
+	{
+		using namespace std::string_literals;
+		std::string nulInComment = "x = 1 # bad\0comment\n"s;
+		EXPECT_ERR(nulInComment, "Encoding / Lexical", "control character");
+
+		std::string belInStr = "x = \"bad\x07\"\n"s;
+		EXPECT_ERR(belInStr, "Encoding / Lexical", "control character");
+	}
+}
+
+void testLexicalAndSyntaxRules() {
+	// Newline & multiline rules
+	EXPECT_ERR("a = 1 b = 2\n", "Syntax", "newline");
+	EXPECT_ERR("sum = 1\n  + 2\n", "Syntax", "");
+	{
+		auto doc = parseOk("a = 1\nb = 2\nsum = (1\n # comment\n + 2)\n"
+						   "arr = [\n 10,\n 20,\n]\n");
+		CHECK(doc.find("sum")->asInt() == 3);
+		CHECK(doc.find("arr")->asList().size() == 2);
+	}
+
+	// Reserved keywords vs contextual 'jv'
+	EXPECT_ERR("true = 1\n", "Syntax", "reserved keyword");
+	EXPECT_ERR("false = 1\n", "Syntax", "reserved keyword");
+	EXPECT_ERR("t = cfg { true = 1 }\n", "Syntax", "reserved keyword");
+	EXPECT_ERR("t = true { a = 1 }\n", "Syntax", "expected");
+	EXPECT_ERR("t = (jv { host = \"a\" })\n", "Syntax", "jv");
+	EXPECT_ERR("t = [jv { host = \"a\" }]\n", "Syntax", "jv");
+	EXPECT_ERR("t = obj { x = jv { host = \"a\" } }\n", "Syntax", "jv");
+	{
+		auto doc = parseOk("jv = 5\nobj = obj { jv = jv + 1 }\n");
+		CHECK(doc.find("jv")->asInt() == 5);
+		CHECK(doc.find("obj")->asObject().findField("jv")->asInt() == 6);
+	}
+
+	// Numbers & INT64_MIN edge case
+	EXPECT_ERR("x = 007\n", "Encoding / Lexical", "leading zero");
+	EXPECT_ERR("x = 01.5\n", "Encoding / Lexical", "leading zero");
+	EXPECT_ERR("x = .5\n", "Syntax", "");
+	EXPECT_ERR("x = 5.\n", "Encoding / Lexical", "decimal point");
+	EXPECT_ERR("x = 1_000\n", "Encoding / Lexical", "malformed");
+	EXPECT_ERR("x = 0x1F\n", "Encoding / Lexical", "malformed");
+	EXPECT_ERR("x = 1e400\n", "Encoding / Lexical", "overflow");
+	EXPECT_ERR("x = 9223372036854775808\n", "Encoding / Lexical", "overflow");
+	EXPECT_ERR(
+		"x = -(9223372036854775808)\n", "Encoding / Lexical", "overflow");
+	EXPECT_ERR("x = --9223372036854775808\n", "Encoding / Lexical", "overflow");
+	EXPECT_ERR("x = +-9223372036854775808\n", "Encoding / Lexical", "overflow");
+	{
+		auto doc = parseOk("a = -9223372036854775808\n"
+						   "b = - 9223372036854775808\n"
+						   "c = 0\n"
+						   "d = 1.5e-10\n"
+						   "e = 2e4\n");
+		CHECK(
+			doc.find("a")->asInt() == std::numeric_limits<std::int64_t>::min());
+		CHECK(
+			doc.find("b")->asInt() == std::numeric_limits<std::int64_t>::min());
+		CHECK(doc.find("c")->asInt() == 0);
+		CHECK(doc.find("e")->asFloat() == 20000.0);
+	}
+
+	// Strings, escapes, embedded NUL, raw strings
+	{
+		auto doc =
+			parseOk("s = \"a\\nb\\tc\\rd\\\"\\\\\\u0041\\U0001F600\\0end\"\n"
+					"r = `\\d{2,4}`\n");
+		const std::string &s = doc.find("s")->asString();
+		CHECK(s.find('\0') != std::string::npos);
+		CHECK(s.starts_with("a\nb\tc\rd\"\\A\xF0\x9F\x98\x80"));
+		CHECK(s.ends_with("end"));
+		CHECK(doc.find("r")->asString() == "\\d{2,4}");
+	}
+	EXPECT_ERR("s = \"\\uD800\"\n", "Encoding / Lexical", "unicode scalar");
+	EXPECT_ERR("s = \"\\U00110000\"\n", "Encoding / Lexical", "unicode scalar");
+	EXPECT_ERR("s = \"\\q\"\n", "Encoding / Lexical", "escape");
+	EXPECT_ERR("s = \"multi\nline\"\n", "Syntax", "unterminated");
+	EXPECT_ERR("r = `multi\nline`\n", "Syntax", "unterminated");
+
+	// Empty document, objects, postfix whitespace
+	EXPECT_ERR("   # only comment\n\n", "Syntax", "at least one declaration");
+	EXPECT_ERR("a = 1\na = 2\n", "Declaration / Scope", "duplicate");
+	EXPECT_ERR("o = t {}\n", "Syntax", "empty");
+	EXPECT_ERR("o = t { a = 1 b = 2 }\n", "Syntax", "newline");
+	EXPECT_ERR(
+		"o = t {\n a = 1\n a = 2\n}\n", "Declaration / Scope", "duplicate");
+	EXPECT_ERR("o = t { x = 1 }\nv = o .x\n", "Syntax", "before '.'");
+	EXPECT_ERR("o = t { x = 1 }\nv = o. x\n", "Syntax", "after '.'");
+	EXPECT_ERR("l = [1, 2]\nv = l [0]\n", "Syntax", "before '['");
+	EXPECT_ERR("v = [1, 2][0]\n", "Syntax", "identifier-rooted");
+	EXPECT_ERR("o = t { x = 1 }\nv = (o).x\n", "Syntax", "identifier-rooted");
+	EXPECT_ERR("v = t { x = 1 }.x\n", "Syntax", "identifier-rooted");
+	{
+		auto doc = parseOk("l = [10, 20]\nv = l[ 1 ]\no = t { a = 1 }\n");
+		CHECK(doc.find("v")->asInt() == 20);
+		CHECK(doc.find("o")->asObject().declaredName() == "o");
+	}
+}
+
+void testScopingAndCycles() {
+	// Forward references, object scope fallback, nested isolation
+	{
+		auto doc = parseOk(R"(
+worker_count = parallel_jobs * 2
+parallel_jobs = 8
+optimization = 2
+version = 1
+parent_only = 99
+
+app = executable {
+  name = "compiler"
+  version = 2
+  optimization = optimization
+  tag = "{name}-v{version}"
+  inner = cfg {
+    version = version
+    sibling_val = x + 10
+    x = 5
+  }
+}
+)");
+		CHECK(doc.find("worker_count")->asInt() == 16);
+		const auto &appObj = doc.find("app")->asObject();
+		CHECK(appObj.findField("optimization")->asInt() == 2);
+		CHECK(appObj.findField("tag")->asString() == "compiler-v2");
+		const auto &innerObj = appObj.findField("inner")->asObject();
+		// Nested object does NOT inherit enclosing
+		// parent_only=app.name/version=2; falls back to top-level version=1.
+		CHECK(innerObj.findField("version")->asInt() == 1);
+		CHECK(innerObj.findField("sibling_val")->asInt() == 15);
+	}
+
+	// Self-reference in object without top-level fallback fails
+	EXPECT_ERR("o = t { missing_self = missing_self }\n", "Declaration / Scope",
+		"undefined identifier");
+
+	// Sibling field order-independence vs sibling cycle
+	{
+		auto doc = parseOk("o = t {\n a = b + 1\n b = 4\n}\n");
+		CHECK(doc.find("o")->asObject().findField("a")->asInt() == 5);
+	}
+	EXPECT_ERR(
+		"o = t {\n a = b\n b = a\n}\n", "Declaration / Scope", "circular");
+
+	// Top-level declaration cycles & declaration-granularity cycles
+	EXPECT_ERR("x = x + 1\n", "Declaration / Scope", "circular");
+	EXPECT_ERR("a = b\nb = a\n", "Declaration / Scope", "circular");
+	EXPECT_ERR("x = obj.a\nobj = t {\n a = 1\n b = x\n}\n",
+		"Declaration / Scope", "circular");
+	EXPECT_ERR("obj = t {\n inner = u { a = obj.x }\n x = 1\n}\n",
+		"Declaration / Scope", "circular");
+}
+
+void testArithmeticAndIndexing() {
+	{
+		auto doc = parseOk(R"(
+a = 5--3
+b = -+-2
+c = 2 + 3 * 4
+d = 1 + 2.5
+e = 5 / 2
+f = 4 / 2
+g = 5 // 2
+h = -7 // 2
+i = -7.0 // 2.0
+j = -7 % 3
+k = 7 % -3
+l = -7.5 % 3.0
+s = "hello" + " world"
+)");
+		CHECK(doc.find("a")->asInt() == 8);
+		CHECK(doc.find("b")->asInt() == 2);
+		CHECK(doc.find("c")->asInt() == 14);
+		CHECK(doc.find("d")->isFloat() && doc.find("d")->asFloat() == 3.5);
+		CHECK(doc.find("e")->isFloat() && doc.find("e")->asFloat() == 2.5);
+		CHECK(doc.find("f")->isFloat() && doc.find("f")->asFloat() == 2.0);
+		CHECK(doc.find("g")->isInt() && doc.find("g")->asInt() == 2);
+		CHECK(doc.find("h")->isInt() && doc.find("h")->asInt() == -4);
+		CHECK(doc.find("i")->isFloat() && doc.find("i")->asFloat() == -4.0);
+		CHECK(doc.find("j")->isInt() && doc.find("j")->asInt() == 2);
+		CHECK(doc.find("k")->isInt() && doc.find("k")->asInt() == -2);
+		CHECK(doc.find("l")->isFloat() && doc.find("l")->asFloat() == 1.5);
+		CHECK(doc.find("s")->asString() == "hello world");
+	}
+
+	EXPECT_ERR("x = 1 / 0\n", "Evaluation / Arithmetic", "zero");
+	EXPECT_ERR("x = 1 // 0.0\n", "Evaluation / Arithmetic", "zero");
+	EXPECT_ERR("x = 1 % 0\n", "Evaluation / Arithmetic", "zero");
+	EXPECT_ERR(
+		"x = 9223372036854775807 + 1\n", "Evaluation / Arithmetic", "overflow");
+	EXPECT_ERR("m = -9223372036854775808\nx = -m\n", "Evaluation / Arithmetic",
+		"overflow");
+	EXPECT_ERR("m = -9223372036854775808\nx = m // -1\n",
+		"Evaluation / Arithmetic", "overflow");
+	EXPECT_ERR("x = \"a\" + 1\n", "Type", "");
+	EXPECT_ERR("x = [1] + [2]\n", "Type", "");
+	EXPECT_ERR("l = [1, 2]\nx = l[1.0]\n", "Type", "int64");
+	EXPECT_ERR("l = [1, 2]\nx = l[-1]\n", "Evaluation / Arithmetic", "bounds");
+	EXPECT_ERR("l = []\nx = l[0]\n", "Evaluation / Arithmetic", "bounds");
+	EXPECT_ERR("x = 1e308 * 10.0\n", "Evaluation / Arithmetic", "non-finite");
+}
+
+void testInterpolationAndFormatting() {
+	{
+		auto doc = parseOk(R"(
+dir = "build"
+name = "app"
+full = "{dir + \"/\" + name}"
+esc_inner = "{\"a\nb\\c\"}"
+wrap = "{{{name}}}"
+lit = "\u007Bname\u007D"
+neg_zero = "{-0.0}"
+f_one = "{1.0}"
+f_hund = "{100.0}"
+f_small = "{0.0001}"
+f_sci_lo = "{0.00001}"
+f_sci_hi = "{10000000000000000.0}"
+pad_neg = "{-5:04d}"
+pad_u = "{42:05u}"
+fmt_f = "{1.25:.1f}"
+fmt_e = "{1234.0:.2e}"
+fmt_g1 = "{100.0:.3g}"
+fmt_g2 = "{0.0001:g}"
+fmt_g3 = "{0.00001:g}"
+fmt_g4 = "{9.999:.3g}"
+fmt_g0 = "{0.0:g}"
+fmt_s = "{\"hé\":4s}"
+)");
+		if (doc.declarations.empty())
+			return;
+		CHECK(doc.find("full")->asString() == "build/app");
+		CHECK(doc.find("esc_inner")->asString() == "a\nb\\c");
+		CHECK(doc.find("wrap")->asString() == "{app}");
+		CHECK(doc.find("lit")->asString() == "{name}");
+		CHECK(doc.find("neg_zero")->asString() == "0.0");
+		CHECK(doc.find("f_one")->asString() == "1.0");
+		CHECK(doc.find("f_hund")->asString() == "100.0");
+		CHECK(doc.find("f_small")->asString() == "0.0001");
+		CHECK(doc.find("f_sci_lo")->asString() == "1e-05");
+		CHECK(doc.find("f_sci_hi")->asString() == "1e+16");
+		CHECK(doc.find("pad_neg")->asString() == "-005");
+		CHECK(doc.find("pad_u")->asString() == "00042");
+		CHECK(doc.find("fmt_f")->asString() == "1.2"); // round-half-to-even!
+		CHECK(doc.find("fmt_e")->asString() == "1.23e+03");
+		CHECK(doc.find("fmt_g1")->asString() == "100");
+		CHECK(doc.find("fmt_g2")->asString() == "0.0001");
+		CHECK(doc.find("fmt_g3")->asString() == "1e-05");
+		CHECK(doc.find("fmt_g4")->asString() == "10");
+		CHECK(doc.find("fmt_g0")->asString() == "0");
+		CHECK(doc.find("fmt_s")->asString() == "hé  ");
+	}
+
+	EXPECT_ERR("x = \"}\"\n", "Syntax", "unmatched '}'");
+	EXPECT_ERR("x = \"{\"\n", "Syntax", "unclosed '{'");
+	EXPECT_ERR("x = \"{}\"\n", "Syntax", "empty expression");
+	EXPECT_ERR("x = \"{`raw`}\"\n", "Syntax", "raw string");
+	EXPECT_ERR("x = \"{1:}\"\n", "Formatting", "");
+	EXPECT_ERR("x = \"{1: 4d}\"\n", "Formatting", "");
+	EXPECT_ERR("x = \"{1.5:d}\"\n", "Formatting", "");
+	EXPECT_ERR("x = \"{-1:u}\"\n", "Formatting", "");
+	EXPECT_ERR("x = \"{\\\"a\\\":04s}\"\n", "Formatting", "");
+	EXPECT_ERR("x = \"{1:.2d}\"\n", "Formatting", "");
+	EXPECT_ERR("l = [1]\nx = \"{l}\"\n", "Formatting", "");
+}
+
+void testSection12MultiDocumentAndComposition() {
+	ScopedTempDir tmp("sec12");
+
+	writeTextFile(tmp.path / "project.jv", R"(
+# Project metadata
+project_name    = "ExampleService"
+project_version = 1.2
+
+# Host-registered read-only namespace (provided by the consuming app)
+env = jv {
+  host = "deploy"
+}
+
+# Document imports
+net = jv {
+  source = "config/network.jv"
+}
+
+profile_cfg = jv {
+  source = "config/{env.profile}.jv"
+}
+
+# Forward reference (uses base_workers declared below)
+max_workers  = base_workers * 2
+base_workers = 4
+timeout_ms   = 5000
+
+# Empty list and formatted string interpolation
+extra_headers = []
+build_label   = "{project_name}-v{project_version:.1f}-w{max_workers:03d}"
+
+# Application-defined object
+service = http_server {
+  name       = project_name
+  label      = build_label
+  bind_addr  = "{net.host}:{net.port}"
+  tls        = profile_cfg.enable_tls
+  headers    = extra_headers
+  timeout_ms = timeout_ms
+  workers    = max_workers
+}
+)");
+
+	writeTextFile(tmp.path / "config/network.jv", R"(
+defaults = jv {
+  source = "defaults.jv"
+}
+
+host = defaults.bind_host
+port = 8443
+svc = library {
+  sources = ["net.cpp"]
+}
+)");
+
+	writeTextFile(tmp.path / "config/defaults.jv", "bind_host = \"0.0.0.0\"\n");
+	writeTextFile(tmp.path / "config/prod.jv", "enable_tls = true\n");
+
+	jv::EvalOptions opts;
+	opts.sandboxRoot = tmp.path;
+	jv::HostNamespace deployNs;
+	deployNs.set("profile", jv::Value::makeString("prod"));
+	opts.hostNamespaces.emplace("deploy", std::move(deployNs));
+
+	auto docRes = jv::parseFile(tmp.path / "project.jv", opts);
+	if (!docRes) {
+		fail(
+			"Section 12 example failed:\n" + docRes.error().format(), __LINE__);
+		return;
+	}
+	const auto &doc = *docRes;
+	CHECK(doc.find("build_label")->asString() == "ExampleService-v1.2-w008");
+	const auto &svc = doc.find("service")->asObject();
+	CHECK(svc.type() == "http_server");
+	CHECK(svc.declaredName() == "service");
+	CHECK(svc.findField("bind_addr")->asString() == "0.0.0.0:8443");
+	CHECK(svc.findField("tls")->asBool() == true);
+	CHECK(svc.findField("timeout_ms")->asInt() == 5000);
+	CHECK(svc.findField("workers")->asInt() == 8);
+
+	// Check imported object metadata & sourceDir
+	auto docNet =
+		jv::parseString("net = jv {\n source = \"config/network.jv\"\n}\n"
+						"ref = net.svc\n",
+			"inline.jv", opts);
+	// inline.jv runs in CWD unless we write a root file in tmp.path:
+	writeTextFile(tmp.path / "consumer.jv",
+		"net = jv {\n source = \"config/network.jv\"\n}\n"
+		"ref1 = net.svc\n"
+		"ref2 = net.svc\n");
+	auto consRes = jv::parseFile(tmp.path / "consumer.jv", opts);
+	CHECK(consRes.has_value());
+	const auto &ref1 = consRes->find("ref1")->asObject();
+	const auto &ref2 = consRes->find("ref2")->asObject();
+	CHECK(ref1.id() == ref2.id());
+	CHECK(ref1.declaredName() == "svc");
+	CHECK(ref1.sourceDir().has_value());
+	CHECK(ref1.sourceDir()->filename() == "config");
+	(void)docNet;
+}
+
+void testJvCompositionErrorsLimitsAndDiagnostics() {
+	ScopedTempDir tmp("errors");
+
+	// jv block rules
+	EXPECT_ERR("a = jv {}\n", "Composition (jv)", "one field");
+	EXPECT_ERR("a = jv {\n source = \"x\"\n host = \"y\"\n}\n",
+		"Composition (jv)", "one field");
+	EXPECT_ERR(
+		"a = jv {\n other = \"x\"\n}\n", "Composition (jv)", "invalid field");
+	EXPECT_ERR("a = jv {\n source = \"\"\n}\n", "Composition (jv)", "empty");
+	EXPECT_ERR("a = jv {\n source = 123\n}\n", "Type", "String");
+	EXPECT_ERR("a = jv {\n source = \"{a.x}.jv\"\n}\n", "Declaration / Scope",
+		"circular");
+	EXPECT_ERR("a = jv {\n host = \"missing\"\n}\n", "Composition (jv)",
+		"unregistered");
+
+	// Non-copyable namespace rules
+	{
+		jv::EvalOptions opts;
+		jv::HostNamespace h;
+		h.set("x", jv::Value::makeInt(1));
+		opts.hostNamespaces.emplace("env", std::move(h));
+
+		expectErr("ns = jv { host = \"env\" }\ncopy = ns\n", "Composition (jv)",
+			"first-class", __LINE__, opts);
+		expectErr("ns = jv { host = \"env\" }\nl = [ns]\n", "Composition (jv)",
+			"first-class", __LINE__, opts);
+		expectErr("ns = jv { host = \"env\" }\no = t { n = ns }\n",
+			"Composition (jv)", "first-class", __LINE__, opts);
+		expectErr("ns = jv { host = \"env\" }\ns = \"{ns}\"\n",
+			"Composition (jv)", "first-class", __LINE__, opts);
+		expectErr("ns = jv { host = \"env\" }\nv = ns[0]\n", "Type",
+			"namespace", __LINE__, opts);
+	}
+
+	// Circular import & sandbox traversal
+	writeTextFile(
+		tmp.path / "a.jv", "b = jv {\n source = \"b.jv\"\n}\nx = b.y\n");
+	writeTextFile(
+		tmp.path / "b.jv", "a = jv {\n source = \"a.jv\"\n}\ny = 1\n");
+	{
+		auto res = jv::parseFile(tmp.path / "a.jv");
+		CHECK(!res.has_value());
+		CHECK(res.error().format().find("circular document import") !=
+			std::string::npos);
+	}
+
+	writeTextFile(tmp.path / "sub/esc.jv",
+		"bad = jv {\n source = \"../../etc/passwd\"\n}\n");
+	{
+		jv::EvalOptions opts;
+		opts.sandboxRoot = tmp.path / "sub";
+		auto res = jv::parseFile(tmp.path / "sub/esc.jv", opts);
+		CHECK(!res.has_value());
+		CHECK(res.error().format().find("sandbox") != std::string::npos);
+	}
+
+	// Eager evaluation of unreferenced declarations
+	EXPECT_ERR("ok = 1\nunused = 1 / 0\n", "Evaluation / Arithmetic", "zero");
+
+	// Diagnostic cap (default 5 + "Further errors suppressed." only when
+	// exceeded)
+	{
+		auto exact5 =
+			jv::parseString("a = u1\nb = u2\nc = u3\nd = u4\ne = u5\n");
+		CHECK(!exact5.has_value());
+		CHECK(exact5.error().diagnostics.size() == 5);
+		CHECK(!exact5.error().truncated);
+		CHECK(exact5.error().format().find("Further errors suppressed.") ==
+			std::string::npos);
+
+		auto res =
+			jv::parseString("a = u1\nb = u2\nc = u3\nd = u4\ne = u5\nf = u6\n");
+		CHECK(!res.has_value());
+		CHECK(res.error().diagnostics.size() == 5);
+		CHECK(res.error().truncated);
+		CHECK(res.error().format().find("Further errors suppressed.") !=
+			std::string::npos);
+	}
+
+	// String budget / Billion laughs & padding DoS
+	EXPECT_ERR("s = \"{1:999999999d}\"\n", "Limit", "budget");
+	{
+		jv::EvalOptions opts;
+		opts.limits.maxStringMemoryBytes = 1024;
+		expectErr("a = \"0123456789abcdef0123456789abcdef\"\n"
+				  "b = a + a\nc = b + b\nd = c + c\ne = d + d\nf = e + e\ng = "
+				  "f + f\n",
+			"Limit", "budget", __LINE__, opts);
+	}
+	{
+		jv::EvalOptions opts;
+		opts.limits.maxNestingDepth = 3;
+		expectErr("x = ((((1))))\n", "Limit", "nesting depth", __LINE__, opts);
+	}
+}
+
+} // namespace
+
+int main() {
+	testUtf8BomLineEndingsAndControls();
+	testLexicalAndSyntaxRules();
+	testScopingAndCycles();
+	testArithmeticAndIndexing();
+	testInterpolationAndFormatting();
+	testSection12MultiDocumentAndComposition();
+	testJvCompositionErrorsLimitsAndDiagnostics();
+
+	if (g_failures != 0) {
+		std::cerr << g_failures << " test(s) failed.\n";
+		return 1;
+	}
+	std::cout << "All JustVariables tests passed.\n";
+	return 0;
+}

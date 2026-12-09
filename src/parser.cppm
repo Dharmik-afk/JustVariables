@@ -1,0 +1,114 @@
+module;
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+module jv:parser;
+
+import :format;
+import :lexer;
+import :types;
+
+namespace jv::detail {
+
+struct ExprAst;
+
+struct IntExprAst {
+	std::int64_t value = 0;
+};
+
+struct FloatExprAst {
+	double value = 0.0;
+};
+
+struct BoolExprAst {
+	bool value = false;
+};
+
+struct StrLitExprAst {
+	std::string text;
+};
+
+struct AstStringPiece {
+	bool isInterp = false;
+	std::string literal;
+	std::unique_ptr<ExprAst> expr;
+	std::optional<FormatSpec> spec;
+	SourceLocation loc;
+};
+
+struct InterpStrExprAst {
+	std::vector<AstStringPiece> pieces;
+};
+
+struct PostfixStepAst {
+	bool isField = true;
+	std::string fieldName;
+	std::unique_ptr<ExprAst> indexExpr;
+	SourceLocation loc;
+};
+
+struct VarRefExprAst {
+	std::string root;
+	std::vector<PostfixStepAst> steps;
+};
+
+struct ListExprAst {
+	std::vector<std::unique_ptr<ExprAst>> elements;
+};
+
+struct FieldDeclAst {
+	std::string name;
+	SourceLocation nameLoc;
+	std::unique_ptr<ExprAst> value;
+};
+
+struct ObjectExprAst {
+	std::string typeName;
+	SourceLocation typeLoc;
+	std::vector<FieldDeclAst> fields;
+};
+
+struct UnaryExprAst {
+	char op = '+';
+	std::unique_ptr<ExprAst> rhs;
+};
+
+enum class BinaryOp { Add, Sub, Mul, TrueDiv, FloorDiv, Mod };
+
+struct BinaryExprAst {
+	BinaryOp op = BinaryOp::Add;
+	std::unique_ptr<ExprAst> lhs;
+	std::unique_ptr<ExprAst> rhs;
+};
+
+struct ExprAst {
+	SourceLocation loc;
+	std::variant<IntExprAst, FloatExprAst, BoolExprAst, StrLitExprAst,
+		InterpStrExprAst, VarRefExprAst, ListExprAst, ObjectExprAst,
+		UnaryExprAst, BinaryExprAst>
+		data;
+};
+
+struct DeclAst {
+	std::string name;
+	SourceLocation nameLoc;
+	bool isJvImport = false;
+	bool isJvSource = false;
+	std::unique_ptr<ExprAst> value;
+};
+
+struct DocumentAst {
+	std::vector<DeclAst> declarations;
+};
+
+bool parseDocument(const std::vector<Token> &tokens, std::string_view docName,
+	const Limits &limits, DocumentAst &out, std::vector<Diagnostic> &diags,
+	bool &truncated);
+
+} // namespace jv::detail
