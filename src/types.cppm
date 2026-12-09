@@ -57,6 +57,31 @@ struct Object {
 	const std::optional<std::filesystem::path> &sourceDir() const noexcept;
 	const std::vector<Field> &fields() const noexcept;
 	const Value *findField(std::string_view name) const noexcept;
+
+	bool is(std::string_view typeName) const noexcept;
+	bool contains(std::string_view name) const noexcept;
+
+	std::optional<std::int64_t> getInt(std::string_view name) const noexcept;
+	std::optional<double> getFloat(std::string_view name) const noexcept;
+	std::optional<double> getNumber(std::string_view name) const noexcept;
+	std::optional<bool> getBool(std::string_view name) const noexcept;
+	std::optional<std::string_view> getString(
+		std::string_view name) const noexcept;
+	const List *getList(std::string_view name) const noexcept;
+	const Object *getObject(std::string_view name) const noexcept;
+	const Object *getObject(
+		std::string_view name, std::string_view expectedType) const noexcept;
+	std::optional<std::vector<std::string>> getStringList(
+		std::string_view name) const;
+
+	std::int64_t intOr(
+		std::string_view name, std::int64_t fallback = 0) const noexcept;
+	double floatOr(std::string_view name, double fallback = 0.0) const noexcept;
+	double numberOr(
+		std::string_view name, double fallback = 0.0) const noexcept;
+	bool boolOr(std::string_view name, bool fallback = false) const noexcept;
+	std::string_view stringOr(
+		std::string_view name, std::string_view fallback = {}) const noexcept;
 };
 
 struct Value {
@@ -92,6 +117,21 @@ struct Value {
 	const List &asList() const { return std::get<List>(data); }
 	List &asList() { return std::get<List>(data); }
 	const jv::Object &asObject() const { return std::get<jv::Object>(data); }
+
+	std::optional<std::int64_t> tryInt() const noexcept;
+	std::optional<double> tryFloat() const noexcept;
+	std::optional<double> tryNumber() const noexcept;
+	std::optional<bool> tryBool() const noexcept;
+	std::optional<std::string_view> tryString() const noexcept;
+	const List *tryList() const noexcept;
+	const jv::Object *tryObject() const noexcept;
+	std::optional<std::vector<std::string>> tryStringList() const;
+
+	std::int64_t intOr(std::int64_t fallback = 0) const noexcept;
+	double floatOr(double fallback = 0.0) const noexcept;
+	double numberOr(double fallback = 0.0) const noexcept;
+	bool boolOr(bool fallback = false) const noexcept;
+	std::string_view stringOr(std::string_view fallback = {}) const noexcept;
 
 	static Value makeInt(std::int64_t v) { return Value{v}; }
 	static Value makeFloat(double v) { return Value{v}; }
@@ -134,6 +174,32 @@ struct HostNamespace {
 	}
 };
 
+struct FieldSpec {
+	std::string name;
+	bool required = false;
+	std::optional<Value::Kind> kind;
+};
+
+struct ObjectSchema {
+	std::string type;
+	std::vector<FieldSpec> fields;
+	bool allowUnknownFields = false;
+
+	ObjectSchema &require(
+		std::string name, std::optional<Value::Kind> kind = std::nullopt);
+	ObjectSchema &optional(
+		std::string name, std::optional<Value::Kind> kind = std::nullopt);
+	ObjectSchema &allowUnknown(bool allow = true) noexcept;
+	const FieldSpec *findField(std::string_view name) const noexcept;
+};
+
+enum class UnknownObjectPolicy {
+	Auto,	// Allow unregistered types when objectSchemas is empty; reject
+			// otherwise
+	Reject, // Reject any unregistered object type
+	Allow	// Allow unregistered object types while validating registered ones
+};
+
 struct Limits {
 	std::size_t maxIdentifierLength = 256;
 	std::size_t maxNestingDepth = 64;
@@ -150,6 +216,8 @@ struct EvalOptions {
 	std::optional<std::filesystem::path> sandboxRoot;
 	bool allowFilesystemImports = true;
 	std::unordered_map<std::string, HostNamespace> hostNamespaces;
+	std::unordered_map<std::string, ObjectSchema> objectSchemas;
+	UnknownObjectPolicy unknownObjectPolicy = UnknownObjectPolicy::Auto;
 };
 
 struct Declaration {
@@ -157,11 +225,54 @@ struct Declaration {
 	Value value;
 };
 
+enum class ObjectScope { TopLevel, TopLevelAndImports, Recursive, All };
+
+struct Document;
+
+struct ImportedDocument {
+	std::string alias;
+	std::shared_ptr<const Document> document;
+};
+
 struct Document {
 	std::filesystem::path path;
 	std::vector<Declaration> declarations;
+	std::vector<ImportedDocument> imports;
 
 	const Value *find(std::string_view name) const noexcept;
+	const Document *imported(std::string_view alias) const noexcept;
+	bool contains(std::string_view name) const noexcept;
+
+	std::vector<Object> objects(
+		ObjectScope scope = ObjectScope::TopLevel) const;
+	std::vector<Object> objects(std::string_view typeName,
+		ObjectScope scope = ObjectScope::TopLevel) const;
+
+	const Object *findObject(std::string_view name) const noexcept;
+	const Object *findObject(
+		std::string_view name, std::string_view expectedType) const noexcept;
+
+	std::optional<std::int64_t> getInt(std::string_view name) const noexcept;
+	std::optional<double> getFloat(std::string_view name) const noexcept;
+	std::optional<double> getNumber(std::string_view name) const noexcept;
+	std::optional<bool> getBool(std::string_view name) const noexcept;
+	std::optional<std::string_view> getString(
+		std::string_view name) const noexcept;
+	const List *getList(std::string_view name) const noexcept;
+	const Object *getObject(std::string_view name) const noexcept;
+	const Object *getObject(
+		std::string_view name, std::string_view expectedType) const noexcept;
+	std::optional<std::vector<std::string>> getStringList(
+		std::string_view name) const;
+
+	std::int64_t intOr(
+		std::string_view name, std::int64_t fallback = 0) const noexcept;
+	double floatOr(std::string_view name, double fallback = 0.0) const noexcept;
+	double numberOr(
+		std::string_view name, double fallback = 0.0) const noexcept;
+	bool boolOr(std::string_view name, bool fallback = false) const noexcept;
+	std::string_view stringOr(
+		std::string_view name, std::string_view fallback = {}) const noexcept;
 };
 
 } // namespace jv

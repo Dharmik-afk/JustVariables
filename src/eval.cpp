@@ -62,6 +62,8 @@ struct DocInstance {
 	std::unordered_map<std::string, std::size_t> nameToIdx;
 	std::vector<DeclSlot> slots;
 	std::vector<Declaration> orderedDecls;
+	std::vector<std::pair<std::string, std::shared_ptr<DocInstance>>>
+		orderedImports;
 };
 
 struct ObjectFrame {
@@ -191,6 +193,8 @@ class Evaluator {
 
 	std::shared_ptr<DocInstance> evalRootString(
 		std::string_view raw, const std::string &docName) {
+		if (!validateObjectSchemas())
+			return nullptr;
 		std::error_code ec;
 		std::filesystem::path cwd = std::filesystem::current_path(ec);
 		auto doc = parseAndInitDoc(raw, docName, std::filesystem::path{}, cwd,
@@ -200,6 +204,38 @@ class Evaluator {
 		if (!evalAllInDoc(*doc))
 			return nullptr;
 		return doc;
+	}
+
+	bool validateObjectSchemas() {
+		const SourceLocation hostLoc{"<host>", 1, 1};
+		for (const auto &[key, schema] : options_.objectSchemas) {
+			if (!isValidAsciiIdent(key, options_.limits.maxIdentifierLength) ||
+				key == "jv" || key == "true" || key == "false") {
+				addDiag("Schema",
+					"invalid object schema type identifier '" + key + "'",
+					hostLoc);
+				return false;
+			}
+			if (!schema.type.empty() && schema.type != key) {
+				addDiag("Schema",
+					"object schema type '" + schema.type +
+						"' does not match registered key '" + key + "'",
+					hostLoc);
+				return false;
+			}
+			for (const auto &field : schema.fields) {
+				if (!isValidAsciiIdent(
+						field.name, options_.limits.maxIdentifierLength) ||
+					field.name == "true" || field.name == "false") {
+					addDiag("Schema",
+						"invalid field identifier '" + field.name +
+							"' in object schema '" + key + "'",
+						hostLoc);
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
   private:
@@ -272,6 +308,7 @@ class Evaluator {
 	bool evalAllInDoc(DocInstance &doc) {
 		bool ok = true;
 		doc.orderedDecls.clear();
+		doc.orderedImports.clear();
 		for (std::size_t i = 0; i < doc.ast.declarations.size(); ++i) {
 			auto b = evalDecl(doc, i);
 			if (!b.has_value()) {
@@ -283,6 +320,9 @@ class Evaluator {
 			if (!b->isNamespace) {
 				doc.orderedDecls.push_back(
 					Declaration{doc.ast.declarations[i].name, b->value});
+			} else if (!b->ns.isHost && b->ns.doc != nullptr) {
+				doc.orderedImports.emplace_back(
+					doc.ast.declarations[i].name, b->ns.doc);
 			}
 		}
 		return ok && diags_.empty();
@@ -571,6 +611,17 @@ class Evaluator {
 	std::optional<Value> evalObjectExpr(DocInstance &doc,
 		const ObjectExprAst &objAst,
 		std::optional<std::string> directDeclName) {
+		const bool rejectUnknown =
+			(options_.unknownObjectPolicy == UnknownObjectPolicy::Reject) ||
+			(options_.unknownObjectPolicy == UnknownObjectPolicy::Auto &&
+				!options_.objectSchemas.empty());
+		auto schemaIt = options_.objectSchemas.find(objAst.typeName);
+		if (schemaIt == options_.objectSchemas.end() && rejectUnknown) {
+			addDiag("Schema", "unknown object type '" + objAst.typeName + "'",
+				objAst.typeLoc);
+			return std::nullopt;
+		}
+
 		ObjectFrame frame;
 		frame.slots.resize(objAst.fields.size());
 		for (std::size_t i = 0; i < objAst.fields.size(); ++i) {
@@ -581,7 +632,7 @@ class Evaluator {
 		auto data = std::make_shared<ObjectData>();
 		data->id = nextObjectId_++;
 		data->type = objAst.typeName;
-		data->declaredName = std::move(directDeclName);
+		data->declaredName = directDeclName;
 		if (!doc.logicalDir.empty())
 			data->sourceDir = doc.logicalDir;
 		data->fields.reserve(objAst.fields.size());
@@ -591,6 +642,56 @@ class Evaluator {
 			if (!v.has_value())
 				return std::nullopt;
 			data->fields.push_back(Field{objAst.fields[i].name, std::move(*v)});
+		}
+
+		if (schemaIt != options_.objectSchemas.end()) {
+			const ObjectSchema &schema = schemaIt->second;
+			const std::string objDesc = directDeclName.has_value()
+				? (objAst.typeName + " '" + *directDeclName + "'")
+				: ("'" + objAst.typeName + "'");
+			bool schemaOk = true;
+
+			for (std::size_t i = 0; i < objAst.fields.size(); ++i) {
+				const auto &fAst = objAst.fields[i];
+				const Value &fVal = data->fields[i].value;
+				const FieldSpec *spec = schema.findField(fAst.name);
+				if (spec == nullptr) {
+					if (!schema.allowUnknownFields) {
+						addDiag("Schema",
+							"unknown field '" + fAst.name + "' in " + objDesc,
+							fAst.nameLoc);
+						schemaOk = false;
+						if (atDiagCap())
+							return std::nullopt;
+					}
+					continue;
+				}
+				if (spec->kind.has_value() && fVal.kind() != *spec->kind) {
+					addDiag("Schema",
+						"field '" + fAst.name + "' in " + objDesc +
+							" expected " + std::string(toString(*spec->kind)) +
+							", got " + std::string(toString(fVal.kind())),
+						fAst.value->loc);
+					schemaOk = false;
+					if (atDiagCap())
+						return std::nullopt;
+				}
+			}
+
+			for (const auto &spec : schema.fields) {
+				if (spec.required && !frame.fieldIdx.contains(spec.name)) {
+					addDiag("Schema",
+						"missing required field '" + spec.name + "' in " +
+							objDesc,
+						objAst.typeLoc);
+					schemaOk = false;
+					if (atDiagCap())
+						return std::nullopt;
+				}
+			}
+
+			if (!schemaOk)
+				return std::nullopt;
 		}
 
 		return Value::makeObject(Object{std::move(data)});
@@ -951,6 +1052,41 @@ class Evaluator {
 	std::unordered_map<std::string, std::shared_ptr<DocInstance>> importCache_;
 };
 
+std::shared_ptr<const Document> exportDocTree(const DocInstance &src,
+	std::unordered_map<const DocInstance *, std::shared_ptr<const Document>>
+		&cache) {
+	if (auto it = cache.find(&src); it != cache.end())
+		return it->second;
+
+	auto out = std::make_shared<Document>();
+	out->path = src.canonicalPath.empty()
+		? std::filesystem::path(src.displayName)
+		: src.canonicalPath;
+	out->declarations = src.orderedDecls;
+	out->imports.reserve(src.orderedImports.size());
+	for (const auto &[alias, child] : src.orderedImports) {
+		out->imports.push_back(
+			ImportedDocument{alias, exportDocTree(*child, cache)});
+	}
+	cache.emplace(&src, out);
+	return out;
+}
+
+Document buildRootDocument(DocInstance &src, std::filesystem::path rootPath) {
+	Document out;
+	out.path = std::move(rootPath);
+	out.declarations = std::move(src.orderedDecls);
+
+	std::unordered_map<const DocInstance *, std::shared_ptr<const Document>>
+		cache;
+	out.imports.reserve(src.orderedImports.size());
+	for (const auto &[alias, child] : src.orderedImports) {
+		out.imports.push_back(
+			ImportedDocument{alias, exportDocTree(*child, cache)});
+	}
+	return out;
+}
+
 } // namespace
 
 std::expected<Document, ErrorReport> evaluateStringImpl(std::string_view source,
@@ -962,10 +1098,7 @@ std::expected<Document, ErrorReport> evaluateStringImpl(std::string_view source,
 	if (!doc || !diags.empty())
 		return std::unexpected(ErrorReport{std::move(diags), truncated});
 
-	Document out;
-	out.path = documentName;
-	out.declarations = std::move(doc->orderedDecls);
-	return out;
+	return buildRootDocument(*doc, std::filesystem::path(documentName));
 }
 
 std::expected<Document, ErrorReport> evaluateFileImpl(
@@ -973,6 +1106,8 @@ std::expected<Document, ErrorReport> evaluateFileImpl(
 	std::vector<Diagnostic> diags;
 	bool truncated = false;
 	Evaluator eval(options, diags, truncated);
+	if (!eval.validateObjectSchemas())
+		return std::unexpected(ErrorReport{std::move(diags), truncated});
 	SourceLocation rootLoc{"<host>", 1, 1};
 	std::filesystem::path rootLogical = path.parent_path().lexically_normal();
 	if (rootLogical == ".")
@@ -981,10 +1116,7 @@ std::expected<Document, ErrorReport> evaluateFileImpl(
 	if (!doc || !diags.empty())
 		return std::unexpected(ErrorReport{std::move(diags), truncated});
 
-	Document out;
-	out.path = path;
-	out.declarations = std::move(doc->orderedDecls);
-	return out;
+	return buildRootDocument(*doc, path);
 }
 
 } // namespace jv::detail

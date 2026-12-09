@@ -581,6 +581,256 @@ void testJvCompositionErrorsLimitsAndDiagnostics() {
 	}
 }
 
+void testObjectRegistrationAndSchemaDiagnostics() {
+	// Default unregistered parser remains permissive per JV v1.2.0.
+	{
+		auto doc = parseOk("w = widget {\n a = 1\n}\n");
+		CHECK(doc.objects("widget").size() == 1);
+	}
+
+	jv::Parser parser;
+	parser.registerObject("executable")
+		.require("sources", jv::Value::Kind::List)
+		.optional("name", jv::Value::Kind::String)
+		.optional("flags", jv::Value::Kind::List)
+		.optional("defines", jv::Value::Kind::Object);
+	parser.registerObject(jv::ObjectSchema{.type = "library"}
+			.require("sources", jv::Value::Kind::List)
+			.optional("linkage", jv::Value::Kind::String)
+			.optional("deps", jv::Value::Kind::List));
+	parser.registerObject("defs").allowUnknown(true);
+
+	// Valid document with registered schemas passes.
+	{
+		auto res = parser.parseString("base = library {\n"
+									  "  sources = [\"base.cpp\"]\n"
+									  "  linkage = \"static\"\n"
+									  "}\n"
+									  "app = executable {\n"
+									  "  sources = [\"main.cpp\"]\n"
+									  "  defines = defs {\n"
+									  "    NDEBUG = true\n"
+									  "    VER = 2\n"
+									  "  }\n"
+									  "}\n",
+			"build.jv");
+		CHECK(res.has_value());
+		if (res) {
+			CHECK(res->objects("executable").size() == 1);
+			CHECK(res->objects("library").size() == 1);
+		}
+	}
+
+	auto expectParserErr = [&](const jv::Parser &p, std::string_view src,
+							   std::string_view substr, std::size_t line,
+							   int testLine) {
+		auto res = p.parseString(src, "schema.jv");
+		if (res.has_value()) {
+			fail("Expected schema error containing '" + std::string(substr) +
+					"'",
+				testLine);
+			return;
+		}
+		CHECK(!res.error().diagnostics.empty());
+		if (!res.error().diagnostics.empty()) {
+			const auto &diag = res.error().diagnostics.front();
+			CHECK(diag.category == "Schema");
+			if (line != 0)
+				CHECK(diag.location.line == line);
+		}
+		CHECK(res.error().format().find(substr) != std::string::npos);
+	};
+
+	// Auto policy rejects unknown object types once schemas are registered.
+	expectParserErr(parser, "a = executble {\n  sources = [\"a.cpp\"]\n}\n",
+		"unknown object type 'executble'", 1, __LINE__);
+
+	// Missing required field, unknown field, and field kind mismatch.
+	expectParserErr(parser, "a = executable {\n  flags = [\"-O2\"]\n}\n",
+		"missing required field 'sources'", 1, __LINE__);
+	expectParserErr(parser,
+		"a = executable {\n  sources = [\"a.cpp\"]\n  bogus = 1\n}\n",
+		"unknown field 'bogus'", 3, __LINE__);
+	expectParserErr(parser, "a = executable {\n  sources = \"main.cpp\"\n}\n",
+		"expected List, got String", 2, __LINE__);
+
+	// Nested objects in lists are validated too.
+	expectParserErr(parser,
+		"items = [\n  executable {\n    flags = []\n  }\n]\n",
+		"missing required field 'sources'", 2, __LINE__);
+
+	// UnknownObjectPolicy::Allow keeps unregistered types valid while enforcing
+	// registered ones.
+	{
+		jv::Parser permissive = parser;
+		permissive.unknownObjectPolicy(jv::UnknownObjectPolicy::Allow);
+		auto ok = permissive.parseString("c = custom {\n  x = 1\n}\n");
+		CHECK(ok.has_value());
+		expectParserErr(permissive, "a = executable {\n  flags = []\n}\n",
+			"missing required field 'sources'", 1, __LINE__);
+	}
+
+	// UnknownObjectPolicy::Reject rejects all objects when no schemas exist.
+	{
+		jv::Parser rejectAll;
+		rejectAll.unknownObjectPolicy(jv::UnknownObjectPolicy::Reject);
+		expectParserErr(rejectAll, "x = thing {\n  a = 1\n}\n",
+			"unknown object type 'thing'", 1, __LINE__);
+	}
+
+	// Imported documents inherit schema enforcement with accurate source paths.
+	{
+		ScopedTempDir tmp("schema_import");
+		writeTextFile(tmp.path / "sub.jv",
+			"bad = library {\n  linkage = \"static\"\n}\n");
+		writeTextFile(tmp.path / "root.jv",
+			"sub = jv {\n  source = \"sub.jv\"\n}\n"
+			"x = 1\n");
+		auto res = parser.parseFile(tmp.path / "root.jv");
+		CHECK(!res.has_value());
+		if (!res) {
+			CHECK(res.error().format().find(
+					  "missing required field 'sources'") != std::string::npos);
+			CHECK(res.error().diagnostics.front().location.document.find(
+					  "sub.jv") != std::string::npos);
+		}
+	}
+
+	// Invalid host schema definitions fail cleanly.
+	{
+		jv::Parser badSchema;
+		badSchema.registerObject("jv");
+		expectParserErr(
+			badSchema, "x = 1\n", "invalid object schema", 1, __LINE__);
+	}
+	{
+		jv::Parser badField;
+		badField.registerObject("widget").require("bad field");
+		expectParserErr(
+			badField, "x = 1\n", "invalid field identifier", 1, __LINE__);
+	}
+}
+
+void testQueryApisAndTypedGetters() {
+	ScopedTempDir tmp("query_api");
+	writeTextFile(tmp.path / "shared.jv",
+		"shared_lib = library {\n  sources = [\"shared.c\"]\n}\n");
+	writeTextFile(tmp.path / "a.jv",
+		"s = jv {\n  source = \"shared.jv\"\n}\n"
+		"sub_exe = executable {\n  sources = [\"sub.cpp\"]\n}\n"
+		"lib_a = s.shared_lib\n");
+	writeTextFile(tmp.path / "b.jv",
+		"s = jv {\n  source = \"shared.jv\"\n}\n"
+		"lib_b = s.shared_lib\n");
+	writeTextFile(tmp.path / "main.jv",
+		"env = jv {\n  host = \"cfg\"\n}\n"
+		"a = jv {\n  source = \"a.jv\"\n}\n"
+		"b = jv {\n  source = \"b.jv\"\n}\n"
+		"count = 7\n"
+		"ratio = 2.5\n"
+		"flag = true\n"
+		"title = \"demo\"\n"
+		"tags = [\"alpha\", \"beta\"]\n"
+		"mixed = [\"alpha\", 1]\n"
+		"core = library {\n  sources = [\"core.c\"]\n}\n"
+		"app = executable {\n"
+		"  sources = [\"main.cpp\"]\n"
+		"  port = 8080\n"
+		"  scale = 1.5\n"
+		"  enabled = true\n"
+		"  mode = env.mode\n"
+		"  meta = defs {\n    V = 3\n  }\n"
+		"}\n"
+		"app_alias = app\n"
+		"helpers = [\n"
+		"  executable {\n    sources = [\"helper.cpp\"]\n  }\n"
+		"]\n");
+
+	jv::Parser parser;
+	parser.sandboxRoot(tmp.path).addHostNamespace("cfg").set(
+		"mode", jv::Value::makeString("fast"));
+
+	auto docRes = parser.parseFile(tmp.path / "main.jv");
+	CHECK(docRes.has_value());
+	if (!docRes)
+		return;
+	const auto &doc = *docRes;
+
+	// Typed Document getters + non-throwing fallbacks.
+	CHECK(doc.contains("title"));
+	CHECK(!doc.contains("missing"));
+	CHECK(doc.getInt("count") == 7);
+	CHECK(!doc.getInt("title").has_value());
+	CHECK(doc.intOr("title", 99) == 99);
+	CHECK(doc.getFloat("ratio") == 2.5);
+	CHECK(doc.getNumber("count") == 7.0);
+	CHECK(doc.getNumber("ratio") == 2.5);
+	CHECK(doc.getBool("flag") == true);
+	CHECK(doc.boolOr("count", false) == false);
+	CHECK(doc.getString("title") == "demo");
+	CHECK(doc.stringOr("count", "fallback") == "fallback");
+	CHECK(doc.getList("tags") != nullptr);
+	CHECK(doc.getStringList("tags") ==
+		(std::vector<std::string>{"alpha", "beta"}));
+	CHECK(!doc.getStringList("mixed").has_value());
+	CHECK(!doc.getStringList("title").has_value());
+
+	// Object lookup and typed field getters.
+	const jv::Object *app = doc.findObject("app", "executable");
+	CHECK(app != nullptr);
+	CHECK(doc.findObject("app", "library") == nullptr);
+	CHECK(doc.findObject("title") == nullptr);
+	if (app) {
+		CHECK(app->is("executable"));
+		CHECK(app->contains("port"));
+		CHECK(!app->contains("missing"));
+		CHECK(app->getInt("port") == 8080);
+		CHECK(app->getNumber("port") == 8080.0);
+		CHECK(app->getFloat("scale") == 1.5);
+		CHECK(app->getBool("enabled") == true);
+		CHECK(app->getString("mode") == "fast");
+		CHECK(app->stringOr("port", "nope") == "nope");
+		CHECK(app->getStringList("sources") ==
+			(std::vector<std::string>{"main.cpp"}));
+		CHECK(app->getObject("meta", "defs") != nullptr);
+		CHECK(app->getObject("meta", "other") == nullptr);
+	}
+
+	// Value try* / *Or directly.
+	const jv::Value *countVal = doc.find("count");
+	CHECK(countVal != nullptr);
+	if (countVal) {
+		CHECK(countVal->tryInt() == 7);
+		CHECK(!countVal->tryString().has_value());
+		CHECK(countVal->tryList() == nullptr);
+		CHECK(countVal->tryObject() == nullptr);
+		CHECK(countVal->stringOr("x") == "x");
+	}
+
+	// Imported document inspection.
+	const jv::Document *aDoc = doc.imported("a");
+	CHECK(aDoc != nullptr);
+	CHECK(doc.imported("env") == nullptr); // host namespaces are not file docs
+	if (aDoc)
+		CHECK(aDoc->objects("executable").size() == 1);
+
+	// Object filtering across scopes with Object::id() deduplication.
+	CHECK(doc.objects().size() == 2); // core, app (app_alias deduplicated)
+	CHECK(doc.objects("executable").size() == 1);
+	CHECK(
+		doc.objects("executable", jv::ObjectScope::TopLevelAndImports).size() ==
+		2); // app, sub_exe
+	CHECK(doc.objects("executable", jv::ObjectScope::Recursive).size() ==
+		2); // app, helper
+	CHECK(doc.objects("executable", jv::ObjectScope::All).size() ==
+		3); // app, helper, sub_exe
+	CHECK(doc.objects("library", jv::ObjectScope::All).size() ==
+		2); // core, shared_lib (diamond import deduplicated)
+	CHECK(doc.objects("defs", jv::ObjectScope::Recursive).size() == 1);
+	CHECK(doc.objects(jv::ObjectScope::All).size() ==
+		6); // core, app, meta, helper, shared_lib, sub_exe
+}
+
 } // namespace
 
 int main() {
@@ -591,6 +841,8 @@ int main() {
 	testInterpolationAndFormatting();
 	testSection12MultiDocumentAndComposition();
 	testJvCompositionErrorsLimitsAndDiagnostics();
+	testObjectRegistrationAndSchemaDiagnostics();
+	testQueryApisAndTypedGetters();
 
 	if (g_failures != 0) {
 		std::cerr << g_failures << " test(s) failed.\n";
