@@ -93,6 +93,58 @@ bool isValidAsciiIdent(std::string_view s, std::size_t maxLen) noexcept {
 	return true;
 }
 
+bool isValidMemberIdent(std::string_view s, std::size_t maxLen) noexcept {
+	return isValidAsciiIdent(s, maxLen) && s != "true" && s != "false";
+}
+
+bool isValidObjectTypeIdent(std::string_view s, std::size_t maxLen) noexcept {
+	return isValidMemberIdent(s, maxLen) && s != "jv";
+}
+
+std::optional<std::int64_t> checkedAddInt64(
+	std::int64_t a, std::int64_t b) noexcept {
+	constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+	constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
+	if ((b > 0 && a > kMax - b) || (b < 0 && a < kMin - b))
+		return std::nullopt;
+	return a + b;
+}
+
+std::optional<std::int64_t> checkedSubInt64(
+	std::int64_t a, std::int64_t b) noexcept {
+	constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+	constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
+	if ((b < 0 && a > kMax + b) || (b > 0 && a < kMin + b))
+		return std::nullopt;
+	return a - b;
+}
+
+std::optional<std::int64_t> checkedMulInt64(
+	std::int64_t a, std::int64_t b) noexcept {
+	if (a == 0 || b == 0)
+		return std::int64_t{0};
+	constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+	constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
+	if (a > 0) {
+		if (b > 0) {
+			if (a > kMax / b)
+				return std::nullopt;
+		} else {
+			if (b < kMin / a)
+				return std::nullopt;
+		}
+	} else {
+		if (b > 0) {
+			if (a < kMin / b)
+				return std::nullopt;
+		} else {
+			if (a < kMax / b)
+				return std::nullopt;
+		}
+	}
+	return a * b;
+}
+
 bool isWithinSandbox(const std::filesystem::path &target,
 	const std::filesystem::path &sandboxRoot) {
 	std::error_code ec;
@@ -209,8 +261,8 @@ class Evaluator {
 	bool validateObjectSchemas() {
 		const SourceLocation hostLoc{"<host>", 1, 1};
 		for (const auto &[key, schema] : options_.objectSchemas) {
-			if (!isValidAsciiIdent(key, options_.limits.maxIdentifierLength) ||
-				key == "jv" || key == "true" || key == "false") {
+			if (!isValidObjectTypeIdent(
+					key, options_.limits.maxIdentifierLength)) {
 				addDiag("Schema",
 					"invalid object schema type identifier '" + key + "'",
 					hostLoc);
@@ -224,9 +276,8 @@ class Evaluator {
 				return false;
 			}
 			for (const auto &field : schema.fields) {
-				if (!isValidAsciiIdent(
-						field.name, options_.limits.maxIdentifierLength) ||
-					field.name == "true" || field.name == "false") {
+				if (!isValidMemberIdent(
+						field.name, options_.limits.maxIdentifierLength)) {
 					addDiag("Schema",
 						"invalid field identifier '" + field.name +
 							"' in object schema '" + key + "'",
@@ -492,7 +543,7 @@ class Evaluator {
 		case Value::Kind::Object: {
 			const auto &obj = v.asObject();
 			if (obj.fields().empty() ||
-				!isValidAsciiIdent(
+				!isValidObjectTypeIdent(
 					obj.type(), options_.limits.maxIdentifierLength)) {
 				addDiag("Composition (jv)",
 					"host namespace contains empty or invalid object", loc);
@@ -504,11 +555,16 @@ class Evaluator {
 				return false;
 			}
 			for (const auto &f : obj.fields()) {
-				if (!isValidAsciiIdent(
-						f.name, options_.limits.maxIdentifierLength) ||
-					!validateHostValue(f.value, loc, depth + 1)) {
+				if (!isValidMemberIdent(
+						f.name, options_.limits.maxIdentifierLength)) {
+					addDiag("Composition (jv)",
+						"host namespace object has invalid field identifier '" +
+							f.name + "'",
+						loc);
 					return false;
 				}
+				if (!validateHostValue(f.value, loc, depth + 1))
+					return false;
 			}
 			return true;
 		}
@@ -519,7 +575,7 @@ class Evaluator {
 	bool validateHostNamespace(const HostNamespace &ns,
 		const std::string &nsName, const SourceLocation &loc) {
 		for (const auto &[k, v] : ns.members) {
-			if (!isValidAsciiIdent(k, options_.limits.maxIdentifierLength)) {
+			if (!isValidMemberIdent(k, options_.limits.maxIdentifierLength)) {
 				addDiag("Composition (jv)",
 					"host namespace '" + nsName +
 						"' has invalid member identifier '" + k + "'",
@@ -577,9 +633,6 @@ class Evaluator {
 		const SourceLocation &loc) {
 		std::string out;
 		const std::size_t budget = options_.limits.maxStringMemoryBytes;
-		const std::size_t remBudget = (allocatedStringBytes_ < budget)
-			? (budget - allocatedStringBytes_)
-			: 0;
 
 		for (const auto &piece : node.pieces) {
 			if (!piece.isInterp) {
@@ -593,6 +646,9 @@ class Evaluator {
 			if (!val.has_value())
 				return std::nullopt;
 
+			const std::size_t remBudget = (allocatedStringBytes_ < budget)
+				? (budget - allocatedStringBytes_)
+				: 0;
 			auto fmtRes = piece.spec.has_value()
 				? formatValueWithSpec(*val, *piece.spec, remBudget)
 				: formatValueDefault(*val, remBudget);
@@ -884,13 +940,13 @@ class Evaluator {
 		if (node.op == '+')
 			return v;
 		if (v->isInt()) {
-			std::int64_t out = 0;
-			if (__builtin_sub_overflow(std::int64_t{0}, v->asInt(), &out)) {
+			auto out = checkedSubInt64(0, v->asInt());
+			if (!out.has_value()) {
 				addDiag("Evaluation / Arithmetic",
 					"int64 overflow in unary negation", loc);
 				return std::nullopt;
 			}
-			return Value::makeInt(out);
+			return Value::makeInt(*out);
 		}
 		return Value::makeFloat(-v->asFloat());
 	}
@@ -949,27 +1005,33 @@ class Evaluator {
 			std::int64_t out = 0;
 
 			switch (node.op) {
-			case BinaryOp::Add:
-				if (__builtin_add_overflow(a, b, &out)) {
+			case BinaryOp::Add: {
+				auto res = checkedAddInt64(a, b);
+				if (!res.has_value()) {
 					addDiag("Evaluation / Arithmetic",
 						"int64 addition overflow", loc);
 					return std::nullopt;
 				}
-				return Value::makeInt(out);
-			case BinaryOp::Sub:
-				if (__builtin_sub_overflow(a, b, &out)) {
+				return Value::makeInt(*res);
+			}
+			case BinaryOp::Sub: {
+				auto res = checkedSubInt64(a, b);
+				if (!res.has_value()) {
 					addDiag("Evaluation / Arithmetic",
 						"int64 subtraction overflow", loc);
 					return std::nullopt;
 				}
-				return Value::makeInt(out);
-			case BinaryOp::Mul:
-				if (__builtin_mul_overflow(a, b, &out)) {
+				return Value::makeInt(*res);
+			}
+			case BinaryOp::Mul: {
+				auto res = checkedMulInt64(a, b);
+				if (!res.has_value()) {
 					addDiag("Evaluation / Arithmetic",
 						"int64 multiplication overflow", loc);
 					return std::nullopt;
 				}
-				return Value::makeInt(out);
+				return Value::makeInt(*res);
+			}
 			case BinaryOp::FloorDiv:
 				if (b == 0) {
 					addDiag("Evaluation / Arithmetic", "floor division by zero",

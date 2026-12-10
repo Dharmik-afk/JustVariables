@@ -5,6 +5,7 @@ module;
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -39,6 +40,65 @@ int hexDigitValue(unsigned char c) noexcept {
 	if (c >= 'a' && c <= 'f')
 		return 10 + (c - 'a');
 	return -1;
+}
+
+// Distinguishes overflow from underflow when std::from_chars reports
+// result_out_of_range (standard C++ leaves the output value unmodified).
+bool isFloatLiteralOverflow(std::string_view lit) noexcept {
+	const std::size_t expMarker = lit.find_first_of("eE");
+	const std::string_view signif =
+		(expMarker == std::string_view::npos) ? lit : lit.substr(0, expMarker);
+
+	const std::size_t dotPos = signif.find('.');
+	std::size_t firstNonZero = std::string_view::npos;
+	for (std::size_t i = 0; i < signif.size(); ++i) {
+		if (signif[i] >= '1' && signif[i] <= '9') {
+			firstNonZero = i;
+			break;
+		}
+	}
+	if (firstNonZero == std::string_view::npos)
+		return false;
+
+	const std::size_t absSigExp = (dotPos == std::string_view::npos)
+		? (signif.size() - firstNonZero - 1)
+		: (firstNonZero < dotPos ? (dotPos - firstNonZero - 1)
+								 : (firstNonZero - dotPos));
+	const bool sigNeg =
+		(dotPos != std::string_view::npos && firstNonZero > dotPos);
+
+	if (expMarker == std::string_view::npos)
+		return !sigNeg;
+
+	std::string_view expPart = lit.substr(expMarker + 1);
+	bool expNeg = false;
+	if (!expPart.empty() &&
+		(expPart.front() == '+' || expPart.front() == '-')) {
+		expNeg = (expPart.front() == '-');
+		expPart.remove_prefix(1);
+	}
+
+	const std::size_t cap =
+		(absSigExp <= std::numeric_limits<std::size_t>::max() - 1000)
+		? (absSigExp + 1000)
+		: std::numeric_limits<std::size_t>::max();
+	std::size_t expMag = 0;
+	for (char c : expPart) {
+		const std::size_t d = static_cast<std::size_t>(c - '0');
+		if (expMag >= cap || expMag > (cap - d) / 10) {
+			expMag = cap;
+			break;
+		}
+		expMag = expMag * 10 + d;
+	}
+
+	if (!sigNeg && !expNeg)
+		return true;
+	if (sigNeg && expNeg)
+		return false;
+	if (!sigNeg && expNeg)
+		return absSigExp >= expMag;
+	return expMag >= absSigExp;
 }
 
 class Lexer {
@@ -304,7 +364,9 @@ class Lexer {
 		double fval = 0.0;
 		const char *end = lit.data() + lit.size();
 		auto [ptr, ec] = std::from_chars(lit.data(), end, fval);
-		if (ptr != end || !std::isfinite(fval) ||
+		const bool isOverflow = (ec == std::errc::result_out_of_range) &&
+			isFloatLiteralOverflow(lit);
+		if (ptr != end || !std::isfinite(fval) || isOverflow ||
 			(ec != std::errc{} && ec != std::errc::result_out_of_range)) {
 			addDiag("Encoding / Lexical",
 				"float64 literal overflow or malformed", tok.line, tok.col);

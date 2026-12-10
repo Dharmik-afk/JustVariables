@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -161,6 +162,11 @@ void testLexicalAndSyntaxRules() {
 	EXPECT_ERR("x = 1_000\n", "Encoding / Lexical", "malformed");
 	EXPECT_ERR("x = 0x1F\n", "Encoding / Lexical", "malformed");
 	EXPECT_ERR("x = 1e400\n", "Encoding / Lexical", "overflow");
+	EXPECT_ERR("x = 1e500\n", "Encoding / Lexical", "overflow");
+	EXPECT_ERR("x = 1.8e308\n", "Encoding / Lexical", "overflow");
+	EXPECT_ERR(
+		"x = 1e99999999999999999999\n", "Encoding / Lexical", "overflow");
+	EXPECT_ERR("x = 0.0001e400\n", "Encoding / Lexical", "overflow");
 	EXPECT_ERR("x = 9223372036854775808\n", "Encoding / Lexical", "overflow");
 	EXPECT_ERR(
 		"x = -(9223372036854775808)\n", "Encoding / Lexical", "overflow");
@@ -171,13 +177,23 @@ void testLexicalAndSyntaxRules() {
 						   "b = - 9223372036854775808\n"
 						   "c = 0\n"
 						   "d = 1.5e-10\n"
-						   "e = 2e4\n");
+						   "e = 2e4\n"
+						   "u1 = 1e-400\n"
+						   "u2 = 1e-99999999999999999999\n"
+						   "u3 = 0.0e500\n"
+						   "u4 = 0e99999999999999999999\n"
+						   "sub = 5e-324\n");
 		CHECK(
 			doc.find("a")->asInt() == std::numeric_limits<std::int64_t>::min());
 		CHECK(
 			doc.find("b")->asInt() == std::numeric_limits<std::int64_t>::min());
 		CHECK(doc.find("c")->asInt() == 0);
 		CHECK(doc.find("e")->asFloat() == 20000.0);
+		CHECK(doc.find("u1")->isFloat() && doc.find("u1")->asFloat() == 0.0);
+		CHECK(doc.find("u2")->isFloat() && doc.find("u2")->asFloat() == 0.0);
+		CHECK(doc.find("u3")->isFloat() && doc.find("u3")->asFloat() == 0.0);
+		CHECK(doc.find("u4")->isFloat() && doc.find("u4")->asFloat() == 0.0);
+		CHECK(doc.find("sub")->isFloat() && doc.find("sub")->asFloat() > 0.0);
 	}
 
 	// Strings, escapes, embedded NUL, raw strings
@@ -308,10 +324,48 @@ s = "hello" + " world"
 	EXPECT_ERR("x = 1 % 0\n", "Evaluation / Arithmetic", "zero");
 	EXPECT_ERR(
 		"x = 9223372036854775807 + 1\n", "Evaluation / Arithmetic", "overflow");
+	EXPECT_ERR("m = -9223372036854775808\nx = m + -1\n",
+		"Evaluation / Arithmetic", "overflow");
+	EXPECT_ERR("m = -9223372036854775808\nx = m - 1\n",
+		"Evaluation / Arithmetic", "overflow");
+	EXPECT_ERR("m = -9223372036854775808\nx = 0 - m\n",
+		"Evaluation / Arithmetic", "overflow");
+	EXPECT_ERR("m = -9223372036854775808\nx = 9223372036854775807 - -1\n",
+		"Evaluation / Arithmetic", "overflow");
 	EXPECT_ERR("m = -9223372036854775808\nx = -m\n", "Evaluation / Arithmetic",
+		"overflow");
+	EXPECT_ERR("m = -9223372036854775808\nx = m * -1\n",
+		"Evaluation / Arithmetic", "overflow");
+	EXPECT_ERR("m = -9223372036854775808\nx = -1 * m\n",
+		"Evaluation / Arithmetic", "overflow");
+	EXPECT_ERR("m = -9223372036854775808\nx = m * 2\n",
+		"Evaluation / Arithmetic", "overflow");
+	EXPECT_ERR(
+		"x = 3037000500 * 3037000500\n", "Evaluation / Arithmetic", "overflow");
+	EXPECT_ERR("x = -3037000500 * -3037000500\n", "Evaluation / Arithmetic",
+		"overflow");
+	EXPECT_ERR("x = -3037000500 * 3037000500\n", "Evaluation / Arithmetic",
 		"overflow");
 	EXPECT_ERR("m = -9223372036854775808\nx = m // -1\n",
 		"Evaluation / Arithmetic", "overflow");
+	{
+		auto doc = parseOk("minv = -9223372036854775808\n"
+						   "maxv = 9223372036854775807\n"
+						   "sum_bound = minv + maxv\n"
+						   "sub_bound = -1 - minv\n"
+						   "mul_pos = 3037000499 * 3037000500\n"
+						   "mul_neg = -3037000499 * -3037000499\n"
+						   "mul_min1 = minv * 1\n"
+						   "mul_min0 = minv * 0\n");
+		CHECK(doc.getInt("sum_bound") == -1);
+		CHECK(doc.getInt("sub_bound") ==
+			std::numeric_limits<std::int64_t>::max());
+		CHECK(doc.getInt("mul_pos") == 9223372033963249500LL);
+		CHECK(doc.getInt("mul_neg") == 9223372030926249001LL);
+		CHECK(
+			doc.getInt("mul_min1") == std::numeric_limits<std::int64_t>::min());
+		CHECK(doc.getInt("mul_min0") == 0);
+	}
 	EXPECT_ERR("x = \"a\" + 1\n", "Type", "");
 	EXPECT_ERR("x = [1] + [2]\n", "Type", "");
 	EXPECT_ERR("l = [1, 2]\nx = l[1.0]\n", "Type", "int64");
@@ -500,6 +554,50 @@ void testJvCompositionErrorsLimitsAndDiagnostics() {
 	EXPECT_ERR("a = jv {\n host = \"missing\"\n}\n", "Composition (jv)",
 		"unregistered");
 
+	// Host namespace reserved keyword & object field validation
+	{
+		for (const char *badIdent : {"true", "false"}) {
+			jv::EvalOptions opts;
+			opts.hostNamespaces["env"].set(badIdent, jv::Value::makeInt(1));
+			expectErr("ns = jv { host = \"env\" }\nx = 1\n", "Composition (jv)",
+				"invalid member identifier", __LINE__, opts);
+		}
+		for (const char *badType : {"jv", "true", "false"}) {
+			auto objData = std::make_shared<jv::ObjectData>();
+			objData->type = badType;
+			objData->fields.push_back(jv::Field{"ok", jv::Value::makeInt(1)});
+			jv::EvalOptions opts;
+			opts.hostNamespaces["env"].set(
+				"obj", jv::Value::makeObject(jv::Object{objData}));
+			expectErr("ns = jv { host = \"env\" }\nx = 1\n", "Composition (jv)",
+				"invalid object", __LINE__, opts);
+		}
+		for (const char *badField : {"true", "false"}) {
+			auto objData = std::make_shared<jv::ObjectData>();
+			objData->type = "cfg";
+			objData->fields.push_back(
+				jv::Field{badField, jv::Value::makeInt(1)});
+			jv::EvalOptions opts;
+			opts.hostNamespaces["env"].set(
+				"obj", jv::Value::makeObject(jv::Object{objData}));
+			expectErr("ns = jv { host = \"env\" }\nx = 1\n", "Composition (jv)",
+				"invalid field identifier", __LINE__, opts);
+		}
+		{
+			auto objData = std::make_shared<jv::ObjectData>();
+			objData->type = "cfg";
+			objData->fields.push_back(jv::Field{"jv", jv::Value::makeInt(42)});
+			jv::EvalOptions opts;
+			opts.hostNamespaces["env"]
+				.set("jv", jv::Value::makeInt(7))
+				.set("obj", jv::Value::makeObject(jv::Object{objData}));
+			auto doc = parseOk(
+				"ns = jv { host = \"env\" }\na = ns.jv\nb = ns.obj.jv\n", opts);
+			CHECK(doc.getInt("a") == 7);
+			CHECK(doc.getInt("b") == 42);
+		}
+	}
+
 	// Non-copyable namespace rules
 	{
 		jv::EvalOptions opts;
@@ -566,6 +664,17 @@ void testJvCompositionErrorsLimitsAndDiagnostics() {
 
 	// String budget / Billion laughs & padding DoS
 	EXPECT_ERR("s = \"{1:999999999d}\"\n", "Limit", "budget");
+	EXPECT_ERR("s = \"{1:10000000d}{1:10000000d}\"\n", "Limit", "budget");
+	{
+		jv::EvalOptions opts;
+		opts.limits.maxStringMemoryBytes = 100;
+		expectErr(
+			"s = \"{1:80d}{1:80d}\"\n", "Limit", "budget", __LINE__, opts);
+		expectErr(
+			"s = \"aaaaaaaaaa{1:95d}\"\n", "Limit", "budget", __LINE__, opts);
+		auto doc = parseOk("s = \"{1:40d}{1:40d}\"\n", opts);
+		CHECK(doc.getString("s")->size() == 80);
+	}
 	{
 		jv::EvalOptions opts;
 		opts.limits.maxStringMemoryBytes = 1024;
