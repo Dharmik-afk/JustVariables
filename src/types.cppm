@@ -1,19 +1,6 @@
-module;
-
-#include <cstddef>
-#include <cstdint>
-#include <expected>
-#include <filesystem>
-#include <memory>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <utility>
-#include <variant>
-#include <vector>
-
 export module jv:types;
+
+import std;
 
 export namespace jv {
 

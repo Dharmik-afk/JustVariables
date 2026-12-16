@@ -1,13 +1,6 @@
-module;
-
-#include <cstddef>
-#include <cstdint>
-#include <string>
-#include <string_view>
-#include <vector>
-
 module jv;
 
+import std;
 import :utf8;
 
 namespace jv::detail {

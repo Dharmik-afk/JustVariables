@@ -1,15 +1,6 @@
-module;
-
-#include <cstdint>
-#include <memory>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <variant>
-#include <vector>
-
 module jv:parser;
 
+import std;
 import :format;
 import :lexer;
 import :types;

@@ -1,18 +1,6 @@
-module;
-
-#include <algorithm>
-#include <charconv>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <expected>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <system_error>
-
 module jv;
 
+import std;
 import :format;
 import :utf8;
 

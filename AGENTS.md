@@ -13,7 +13,7 @@ The project maintains strict three-layer separation (`README.md` Section 3):
 
 ## Build, Format, and Test Commands
 
-Requires **CMake >= 3.28**, **Ninja**, and a **C++23 modules-capable compiler** (verified with Clang 21.1.8).
+Requires **CMake >= 4.5**, **Ninja**, and a **C++23 modules-capable compiler** with `import std;` support (verified with Clang 21.1.8).
 
 ```bash
 # Configure (if build/ does not exist or CMakeLists.txt changed)
@@ -54,7 +54,7 @@ If you add or rename files in `src/`, update the matching `FILE_SET` (`CXX_MODUL
 ## Code & Language Invariants
 
 - **Formatting & Style**: Follow `.clang-format` (`BasedOnStyle: LLVM`, `UseTab: Always`, `TabWidth: 4`, `IndentWidth: 4`, `AlignAfterOpenBracket: DontAlign`, `AlignOperands: DontAlign`).
-- **Module Hygiene**: Put standard headers in the global module fragment (`module; ...`) before `module ...;` / `export module ...;`. Keep implementation details in `jv::detail` partitions rather than exposing internal AST/lexer types in `jv:types`.
+- **Module Hygiene**: Import the C++23 standard library via `import std;` immediately after the module declaration (`module ...;` / `export module ...;`), rather than `#include`ing standard headers in a global module fragment. Reserve global module fragments strictly for non-modular third-party or platform headers if ever required, and keep implementation details in `jv::detail` partitions rather than exposing internal AST/lexer types in `jv:types`.
 - **No Exceptions as Control Flow**: Return `std::expected<..., ErrorReport>` / `std::optional` and append structured `Diagnostic` entries. Always respect `limits.maxDiagnostics` and set `truncated = true` when capped.
 - **Diagnostic Categories**: Use the existing category strings:
   - `Encoding / Lexical`, `Syntax`, `Declaration / Scope`, `Type`, `Evaluation / Arithmetic`, `Formatting`, `Composition (jv)`, `Limit`, `Schema`.

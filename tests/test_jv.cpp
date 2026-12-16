@@ -1,15 +1,6 @@
-#include <cmath>
-#include <cstdint>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <limits>
-#include <memory>
-#include <string>
-#include <string_view>
 #include <unistd.h>
-#include <vector>
 
+import std;
 import jv;
 
 namespace {
