@@ -2,7 +2,8 @@
 
 Operational instructions for AI coding agents working in the **JustVariables (`jv`)** repository — a dependency-free C++23 module library (`jv::jv`) implementing the JustVariables `v1.2.0` Draft configuration language.
 
-For the full language specification (including the three-layer architecture, ABNF grammar, and semantics) and library overview, see [README.md](README.md).
+- For the normative language specification (three-layer architecture, semantics, ABNF grammar, and error categories), see [SPEC.md](SPEC.md).
+- For library overview, CMake integration, and public C++ API summary, see [README.md](README.md).
 
 ## Commands
 
@@ -43,7 +44,8 @@ C++23 modules live in `src/` and are registered explicitly in `CMakeLists.txt`. 
 | `src/parser.cppm`, `src/parser.cpp` | `jv:parser` (`internal_modules`, `jv::detail`) | Recursive-descent AST builder (`DocumentAst`, `DeclAst`, `ExprAst`): newline statement/field separation, `ml-expression` rules inside `(...)`/`[...]`, identifier-rooted postfix `.`/`[]`, top-level-only `jv { ... }`, non-empty objects, direct `-9223372036854775808` -> `INT64_MIN`, and nesting/element limits. |
 | `src/eval.cppm`, `src/eval.cpp` | `jv:eval` (`internal_modules`, `jv::detail`) | `Evaluator`: host schema validation, `parseAndInitDoc`, demand-driven memoized evaluation with cycle detection, eager validation sweep (`evalAllInDoc`), `jv` import caching/sandboxing, checked integer/float arithmetic, and immutable `Document` export. |
 | `tests/test_jv.cpp` | `jv_tests` | Self-contained test suite importing `jv` (uses `CHECK`, `parseOk`, `expectErr`/`EXPECT_ERR`, and `ScopedTempDir`; no external test framework). |
-| `README.md` | Docs | Library overview, C++23 integration guide, and full JustVariables `v1.2.0` Draft specification. |
+| `README.md` | Docs | Project landing page, quick example, CMake integration, and public C++ API overview. |
+| `SPEC.md` | Docs | Normative JustVariables `v1.2.0` (Draft) language specification, ABNF grammar, and error categories. |
 
 ## Code & Language Invariants
 
@@ -66,8 +68,8 @@ C++23 modules live in `src/` and are registered explicitly in `CMakeLists.txt`. 
   - `Limit`
   - `Schema`
 
-### Specification Compliance (`README.md`)
-- **Three-layer separation**: Keep language semantics, parser/host I/O/limits, and consuming-application schema validation cleanly separated.
+### Specification Compliance ([SPEC.md](SPEC.md))
+- **Three-layer separation**: Keep language semantics, parser/host I/O/limits, and consuming-application schema validation cleanly separated (`SPEC.md` Section 3).
 - **Eager evaluation**: Preserve `evalAllInDoc` across all top-level declarations, fields, lists, and imported documents (even unreferenced ones).
 - **Cycle granularity**: Track cycles at **declaration level** for top-level declarations and **field level** for sibling fields inside an object; nested objects must never inherit parent object fields.
 - **Non-copyable namespaces**: Keep `jv` import aliases as compile-time `NamespaceHandle`s, never first-class `Value`s.
@@ -91,4 +93,4 @@ C++23 modules live in `src/` and are registered explicitly in `CMakeLists.txt`. 
 - **Before finishing a change**:
   1. Run `clang-format -i src/* tests/*`.
   2. Run `cmake --build build && ctest --test-dir build --output-on-failure` and ensure all tests pass.
-  3. Update `README.md` if any language rule or public API changes, and update `AGENTS.md` if module partitions, build flags, or internal invariants change.
+  3. Update `SPEC.md` if any language rule changes, `README.md` if public C++ APIs or integration steps change, and `AGENTS.md` if module partitions, build flags, or internal invariants change.
