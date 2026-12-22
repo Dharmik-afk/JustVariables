@@ -65,6 +65,7 @@ server = http_server {
 }
 
 # 7. Contextual keywords: 'select', 'when', and 'else' remain valid identifiers
+#    (and 'when' can even serve as both a variable name and an object type name)
 select = 10
 when   = true
 else   = 20
@@ -78,4 +79,17 @@ when_obj = when {
   select = 1
   when   = 2
   else   = 3
+}
+
+# 8. Separate namespaces: a declaration, object type, and field may share the same name
+route_path = "/health"
+route = select(env) {
+  when "prod" => route {
+    route = route_path
+    tls   = true
+  }
+  else => route {
+    route = route_path
+    tls   = false
+  }
 }

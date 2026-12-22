@@ -7,7 +7,7 @@
 
 ## Highlights
 
-- **Minimal & declarative**: Five core data types (`int64`/`float64` Numbers, `String`, `Boolean`, `List`, `Object`), order-independent references, lightweight arithmetic, exact comparison and short-circuit logical operators, contextual `select` expressions with branch type unification, single-pass string interpolation, and isolated `jv` namespaces—no functions, loops, `null`, or mutable state.
+- **Minimal & declarative**: Five core data types (`int64`/`float64` Numbers, `String`, `Boolean`, `List`, `Object`), order-independent references, lightweight arithmetic, exact comparison and short-circuit logical operators, contextual `select` expressions with branch type unification, separate object-type/variable namespaces (allowing a variable, object type, and field to share the same name), single-pass string interpolation, and isolated `jv` namespaces—no functions, loops, `null`, or mutable state.
 - **Three-layer separation**: Strictly separates core language semantics, parser/host I/O & limits, and consuming-application schema validation (see [SPEC.md](SPEC.md), Section 3).
 - **Deterministic & strict**: Eager evaluation across all declarations and imports, cycle detection, deterministic `float64` formatting, and no implicit type coercion outside string interpolation.
 - **Safe for untrusted configs**: Built-in resource `Limits`, string memory budgets, import sandboxing, and capped structured diagnostics (`ErrorReport`).
@@ -91,3 +91,4 @@ Exported from `export module jv;` ([src/jv.cppm](https://www.google.com/search?q
 | :--- | :--- |
 | [SPEC.md](SPEC.md) | Full JustVariables `v1.3.0` (Draft) language specification, evaluation model, security/resource limits, formal ABNF grammar, and error categories. |
 | [AGENTS.md](AGENTS.md) | Contributor and coding-agent guide: exact build/test/format commands, C++23 module partition map, internal invariants, and common pitfalls. |
+| [examples/README.md](examples/README.md) | Annotated `.jv` configuration examples (including `select`, scoping, same-named object types/variables, and multi-doc imports) and C++23 host usage. |
