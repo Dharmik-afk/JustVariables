@@ -31,10 +31,13 @@ std::optional<CmpOp> tokenToCmpOp(Token::Kind k) noexcept {
 class Parser {
   public:
 	Parser(const std::vector<Token> &tokens, std::string_view docName,
-		const Limits &limits, std::vector<Diagnostic> &diags, bool &truncated,
+		const Limits &limits, const PolicyRules &rules,
+		std::vector<Diagnostic> &diags, bool &truncated,
+		std::vector<Diagnostic> &warnings, bool &warningsTruncated,
 		std::size_t initialDepth = 0, bool inInterpolation = false)
-		: tokens_(tokens), docName_(docName), limits_(limits), diags_(diags),
-		  truncated_(truncated), depth_(initialDepth),
+		: tokens_(tokens), docName_(docName), limits_(limits), rules_(rules),
+		  diags_(diags), truncated_(truncated), warnings_(warnings),
+		  warningsTruncated_(warningsTruncated), depth_(initialDepth),
 		  inInterpolation_(inInterpolation) {}
 
 	bool parseDoc(DocumentAst &out) {
@@ -125,6 +128,20 @@ class Parser {
 		}
 		diags_.push_back(
 			Diagnostic{std::move(category), std::move(msg), std::move(loc)});
+	}
+
+	void addWarning(std::string category, std::string msg, const Token &t) {
+		addWarningAt(std::move(category), std::move(msg), locOf(t));
+	}
+
+	void addWarningAt(
+		std::string category, std::string msg, SourceLocation loc) {
+		if (warnings_.size() >= limits_.maxDiagnostics) {
+			warningsTruncated_ = true;
+			return;
+		}
+		warnings_.push_back(Diagnostic{std::move(category), std::move(msg),
+			std::move(loc), DiagnosticSeverity::Warning});
 	}
 
 	bool enterNesting(const Token &t) {
@@ -576,8 +593,9 @@ class Parser {
 				return nullptr;
 			}
 
-			Parser subParser(seg.interpTokens, docName_, limits_, diags_,
-				truncated_, depth_ + 1, true);
+			Parser subParser(seg.interpTokens, docName_, limits_, rules_,
+				diags_, truncated_, warnings_, warningsTruncated_, depth_ + 1,
+				true);
 			piece.expr = subParser.parseStandaloneSingleLineExpr();
 			if (!piece.expr)
 				return nullptr;
@@ -777,8 +795,28 @@ class Parser {
 		}
 
 		if (peek().kind != Token::Kind::Ident || peek().text != "else") {
-			addDiag("Syntax", "select expression must end with an 'else' arm",
-				peek());
+			if (!rules_.requireSelectElse &&
+				peek().kind == Token::Kind::RBrace) {
+				addWarning("Syntax",
+					"select expression is missing an 'else' arm", selectTok);
+				advance(); // '}'
+				leaveNesting();
+				if (!checkNoDisallowedPostfix())
+					return nullptr;
+				auto node = std::make_unique<ExprAst>();
+				node->loc = locOf(selectTok);
+				node->data = std::move(selectAst);
+				return node;
+			}
+			if (rules_.requireSelectElse) {
+				addDiag("Syntax",
+					"select expression must end with an 'else' arm", peek());
+			} else if (peek().kind == Token::Kind::Eof) {
+				addDiag("Syntax", "unclosed '{' in select expression", lb);
+			} else {
+				addDiag("Syntax",
+					"expected 'else' arm or '}' in select expression", peek());
+			}
 			leaveNesting();
 			return nullptr;
 		}
@@ -1025,8 +1063,11 @@ class Parser {
 	const std::vector<Token> &tokens_;
 	std::string_view docName_;
 	const Limits &limits_;
+	const PolicyRules &rules_;
 	std::vector<Diagnostic> &diags_;
 	bool &truncated_;
+	std::vector<Diagnostic> &warnings_;
+	bool &warningsTruncated_;
 	std::size_t pos_ = 0;
 	std::size_t depth_ = 0;
 	bool inInterpolation_ = false;
@@ -1035,9 +1076,12 @@ class Parser {
 } // namespace
 
 bool parseDocument(const std::vector<Token> &tokens, std::string_view docName,
-	const Limits &limits, DocumentAst &out, std::vector<Diagnostic> &diags,
-	bool &truncated) {
-	Parser parser(tokens, docName, limits, diags, truncated, 0);
+	const Limits &limits, PolicyMode policy, DocumentAst &out,
+	std::vector<Diagnostic> &diags, bool &truncated,
+	std::vector<Diagnostic> &warnings, bool &warningsTruncated) {
+	const PolicyRules rules = resolvePolicy(policy);
+	Parser parser(tokens, docName, limits, rules, diags, truncated, warnings,
+		warningsTruncated, 0);
 	return parser.parseDoc(out);
 }
 

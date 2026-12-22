@@ -20,6 +20,7 @@ class Parser {
 	Parser &clearSandboxRoot() noexcept;
 	Parser &allowFilesystemImports(bool allow = true) noexcept;
 	Parser &limits(Limits limits) noexcept;
+	Parser &withPolicy(PolicyMode policy) noexcept;
 
 	const EvalOptions &options() const noexcept { return options_; }
 	EvalOptions &options() noexcept { return options_; }

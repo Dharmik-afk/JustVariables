@@ -1,13 +1,13 @@
 # JustVariables (`jv`)
 
-**JustVariables (`jv`)** is a minimal, declarative configuration language (`v1.3.0` Draft) paired with a dependency-free C++23 module library (`jv::jv`) for expressing structured configuration through immutable variable declarations.
+**JustVariables (`jv`)** is a minimal, declarative configuration language (`v1.3.0`) paired with a dependency-free C++23 module library (`jv::jv`) for expressing structured configuration through immutable variable declarations.
 
-> **Status:** Implements the JustVariables `v1.3.0` (Draft) specification. See [SPEC.md](SPEC.md) for the normative language definition, formal ABNF grammar, and error taxonomy.
+> **Status:** Implements the JustVariables `v1.3.0` specification. See [SPEC.md](SPEC.md) for the normative language definition, formal ABNF grammar, and error taxonomy.
 
 ## Why JustVariables?
 
 - **Small, predictable core:** Five data types (`int64`/`float64` Numbers, `String`, `Boolean`, `List`, `Object`), order-independent variable references, arithmetic, exact comparisons, short-circuit logic, declarative `select` expressions, single-pass string interpolation, and isolated `jv` namespaces.
-- **Strict and deterministic:** Eagerly validates every declaration and import (even unreferenced ones), detects all dependency and import cycles, formats `float64` deterministically, and forbids implicit type coercion outside string interpolation.
+- **Configurable policy & deterministic evaluation:** Eagerly validates every declaration and import (even unreferenced ones), detects all dependency and import cycles, formats `float64` deterministically, forbids implicit type coercion outside string interpolation, and supports `PolicyMode::Permissive` (default) or `PolicyMode::Strict` for normative conformance.
 - **Three-layer architecture:** Cleanly separates core language semantics, parser/host I/O and resource limits, and consuming-application object schemas ([SPEC.md, Section 3](SPEC.md#3-architecture-and-layer-separation)).
 - **Built for untrusted input:** Ships with configurable resource `Limits`, string memory budgets (mitigating expansion and format-padding DoS), filesystem import sandboxing, and capped structured diagnostics (`ErrorReport`).
 - **Dependency-free C++23 module:** Consumed via `import jv;` with exception-free `std::expected` error reporting, host-registered `ObjectSchema` validation, and immutable typed query objects.
@@ -63,7 +63,7 @@ service = http_server {
 | **Data Types** | `Number` (`int64` and finite IEEE 754 `float64`), `String` (UTF-8 quoted `"..."` or raw `` `...` ``), `Boolean` (`true`/`false`), `List` (`[...]`, heterogeneous, zero-indexed), `Object` (`type_name { ... }`, non-empty). |
 | **Scoping** | Top-level declarations are order-independent and immutable. Object fields resolve sibling fields first, then top-level declarations; nested objects never inherit parent fields. Variable, field, and object-type names use separate namespaces. |
 | **Operators** | Arithmetic (`+`, `-`, `*`, `/` always `float64`, `//` floor division, `%`), string `+`, non-associative exact comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), and short-circuit logic (`!`, `&&`, `\|\|`). |
-| **`select`** | Switch (`select(target) { when ... => ... else => ... }`) and conditional (`select { when cond => ... else => ... }`) forms; all branches must unify to one type and an `else` arm is required. |
+| **`select`** | Switch (`select(target) { when ... => ... else => ... }`) and conditional (`select { when cond => ... else => ... }`) forms; default `PolicyMode::Permissive` allows omitting `else`, duplicate literal arms, `Unknown`/unresolved branches, or mixed `Object<T>` types with warnings, while `PolicyMode::Strict` enforces full normative errors. |
 | **Interpolation** | Single-pass `{expr}` and `{expr:spec}` (`d`, `i`, `u`, `f`, `e`, `g`, `s` with width/precision/zero-pad) inside quoted strings; escape braces with `{{` / `}}`. |
 | **Composition** | Top-level `alias = jv { source = "..." }` (file import) and `alias = jv { host = "..." }` (host-provided snapshot). Namespaces are non-copyable and isolated per document. |
 
@@ -129,10 +129,10 @@ Exported from `export module jv;` ([src/jv.cppm](src/jv.cppm) and [src/types.cpp
 
 | Area | Public Entry Points & Types |
 | :--- | :--- |
-| **Parsing** | `jv::Parser` (fluent builder), `jv::parseString`, `jv::parseFile` — all return `std::expected<..., ErrorReport>` without throwing for parse/eval errors. |
-| **Data Model** | `Document`, `Object`, `ObjectData`, `Value`, `List`, `Field`, `ImportedDocument`, `ObjectScope` |
-| **Options & Schemas** | `EvalOptions`, `Limits`, `HostNamespace`, `ObjectSchema`, `FieldSpec`, `UnknownObjectPolicy` |
-| **Diagnostics** | `SourceLocation`, `Diagnostic`, `ErrorReport` (including capped reporting and truncation status) |
+| **Parsing** | `jv::Parser` (fluent builder including `.withPolicy(...)`), `jv::parseString`, `jv::parseFile` — all return `std::expected<..., ErrorReport>` without throwing for parse/eval errors. |
+| **Data Model** | `Document` (including non-fatal `warnings`/`warningsTruncated`), `Object`, `ObjectData`, `Value`, `List`, `Field`, `ImportedDocument`, `ObjectScope` |
+| **Options & Schemas** | `EvalOptions`, `PolicyMode` (`Permissive` default / `Strict`), `Limits`, `HostNamespace`, `ObjectSchema`, `FieldSpec`, `UnknownObjectPolicy` |
+| **Diagnostics** | `SourceLocation`, `Diagnostic`, `DiagnosticSeverity`, `ErrorReport` (including independent error/warning capping and truncation status) |
 
 ## Security and Resource Controls
 
@@ -147,7 +147,7 @@ When parsing untrusted `.jv` files, configure `EvalOptions` and `Limits` to enfo
 
 | Document | Description |
 | :--- | :--- |
-| [SPEC.md](SPEC.md) | Normative JustVariables `v1.3.0` (Draft) language specification, evaluation model, security requirements, ABNF grammar, and error categories. |
+| [SPEC.md](SPEC.md) | Normative JustVariables `v1.3.0` language specification, evaluation model, security requirements, ABNF grammar, and error categories. |
 | [examples/README.md](examples/README.md) | Annotated `.jv` examples (`select`, scoping, same-named types/variables, multi-document imports) and C++23 host usage. |
 | [AGENTS.md](AGENTS.md) | Repository engineering guide for AI coding agents and contributors: exact build/format/test commands, C++23 module partition map, internal invariants, and pitfalls. |
 

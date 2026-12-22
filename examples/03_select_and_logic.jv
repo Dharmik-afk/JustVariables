@@ -43,9 +43,9 @@ safe_avg   = select {
   when weight > 0 => total / weight
   else => 0
 }
-safe_first = select {
-  when has_items => items[0]
-  else => "empty"
+safe_head_ok = select {
+  when has_items => items[0] == "ok"
+  else => false
 }
 safe_fmt   = select {
   when retry_num >= 0 => "{retry_num:u}"

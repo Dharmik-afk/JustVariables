@@ -10,10 +10,17 @@ struct SourceLocation {
 	std::size_t column = 1;
 };
 
+enum class DiagnosticSeverity {
+	Error,
+	Warning,
+	Info,
+};
+
 struct Diagnostic {
 	std::string category;
 	std::string message;
 	SourceLocation location;
+	DiagnosticSeverity severity = DiagnosticSeverity::Error;
 
 	std::string format() const;
 };
@@ -21,6 +28,8 @@ struct Diagnostic {
 struct ErrorReport {
 	std::vector<Diagnostic> diagnostics;
 	bool truncated = false;
+	std::vector<Diagnostic> warnings;
+	bool warningsTruncated = false;
 
 	std::string format() const;
 	std::string_view primaryMessage() const noexcept {
@@ -180,6 +189,11 @@ struct ObjectSchema {
 	const FieldSpec *findField(std::string_view name) const noexcept;
 };
 
+enum class PolicyMode {
+	Strict,
+	Permissive,
+};
+
 enum class UnknownObjectPolicy {
 	Auto,	// Allow unregistered types when objectSchemas is empty; reject
 			// otherwise
@@ -206,6 +220,7 @@ struct EvalOptions {
 	std::unordered_map<std::string, HostNamespace> hostNamespaces;
 	std::unordered_map<std::string, ObjectSchema> objectSchemas;
 	UnknownObjectPolicy unknownObjectPolicy = UnknownObjectPolicy::Auto;
+	PolicyMode policy = PolicyMode::Permissive;
 };
 
 struct Declaration {
@@ -226,6 +241,8 @@ struct Document {
 	std::filesystem::path path;
 	std::vector<Declaration> declarations;
 	std::vector<ImportedDocument> imports;
+	std::vector<Diagnostic> warnings;
+	bool warningsTruncated = false;
 
 	const Value *find(std::string_view name) const noexcept;
 	const Document *imported(std::string_view alias) const noexcept;

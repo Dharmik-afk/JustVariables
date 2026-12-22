@@ -1,9 +1,9 @@
-# JustVariables (JV) Language Specification — v1.3.0 (Draft)
+# JustVariables (JV) Language Specification — v1.3.0
 
 | Property | Value |
 | :--- | :--- |
 | Specification Version | 1.3.0 |
-| Status | Draft |
+| Status | Final |
 | Filename Extension | `.jv` |
 | Media Type (Provisional) | `application/jv` (unregistered) |
 | Character Encoding | UTF-8 |
@@ -55,8 +55,8 @@ Control characters in the ranges `U+0000`–`U+0008`, `U+000A`–`U+001F`, and `
 
 JV separates responsibilities across three distinct layers:
 
-1. **Language Layer (This Specification)**: Defines lexical rules, grammar, the five core data types, scoping, expression evaluation, interpolation, and namespace isolation. Every conforming parser MUST agree on whether a document is valid and on the evaluated values it produces.
-2. **Implementation / Parser Layer**: Handles host I/O, document loading for `jv { source = ... }`, registration of read-only namespaces for `jv { host = ... }`, configurable resource limits, and diagnostic formatting.
+1. **Language Layer (This Specification)**: Defines lexical rules, grammar, the five core data types, scoping, expression evaluation, interpolation, and namespace isolation. Under the normative `Strict` policy (`PolicyMode::Strict`), every conforming parser MUST agree on whether a document is valid and on the evaluated values it produces.
+2. **Implementation / Parser Layer**: Handles host I/O, document loading for `jv { source = ... }`, registration of read-only namespaces for `jv { host = ... }`, configurable resource limits, policy modes (`PolicyMode::Permissive` by default in the C++23 library, with opt-in `PolicyMode::Strict` for normative conformance), and diagnostic formatting.
 3. **Consuming Application Layer**: Defines recognized application object types (e.g., `server`, `executable`, `pipeline`), required and optional fields, field type constraints, string interpretation (paths, URLs, durations, patterns), and domain-specific validation.
 
 An unrecognized application object type is an application-layer validation error, not a JV syntax or evaluation error.
@@ -380,7 +380,7 @@ Postfix operators `.` (member access) and `[]` (list indexing) MUST be applied o
 - **Modulo (`%`)**:
   - For `int64` operands, satisfies the exact identity `a == (a // b) * b + (a % b)`, where the result has the same sign as the divisor `b` (or is `0`): `-7 % 3 -> 2`; `7 % -3 -> -2`.
   - For `float64` operands, computes the floored remainder `r = a - floor(a / b) * b` in IEEE 754 `float64` (preserving the sign of `b` when non-zero; floating-point rounding may cause `a == (a // b) * b + (a % b)` not to hold bit-for-bit).
-- **Error conditions**: Division, floor division, or modulo by `0` or `0.0`; signed 64-bit `int64` overflow (including unary `-` on `-9223372036854775808` and `-9223372036854775808 // -1`); and non-finite `float64` results (`+Inf`, `-Inf`, `NaN`) MUST produce evaluation errors.
+- **Error conditions**: Division, floor division, or modulo by `0` or `0.0`; signed 64-bit `int64` overflow (including unary `-` on `-9223372036854775808` and `-9223372036854775808 // -1`); `int64` $\to$ `float64` promotion outside $[-2^{53}, 2^{53}]$ that loses precision in IEEE 754 `float64` (under normative `Strict` conformance; under `Permissive` policy—the C++23 library default—implementations MAY emit an `Evaluation / Arithmetic` warning and apply IEEE 754 rounding); and non-finite `float64` results (`+Inf`, `-Inf`, `NaN`) MUST produce evaluation errors. Zero-divisor checks take precedence over conversion precision checks.
 
 ### 8.3 String Concatenation
 
@@ -423,12 +423,14 @@ workers = select {
 }
 ```
 
-- **Mandatory `when` and `else`**: Every `select` expression MUST contain at least one `when` arm and MUST end with a single `else => expression` arm.
+- **Mandatory `when` and `else`**: Every `select` expression MUST contain at least one `when` arm and, under normative `Strict` conformance, MUST end with a single `else => expression` arm. Under `Permissive` policy (the C++23 library default), implementations MAY allow omitting `else` (emitting a `Syntax` warning) and report an `Evaluation / Arithmetic` error at runtime if no `when` arm matches.
+- **Duplicate Literal `when` Arms**: Under normative `Strict` conformance, duplicate literal `when` arms—including duplicate switch patterns (checked via exact scalar equality, e.g., `1` and `1.0`, `0` and `-0.0`, `"a"` and `` `a` ``) and duplicate boolean literal conditions in conditional `select` (`when true`, `when false`)—MUST be rejected as `Syntax` errors. Under `Permissive` policy, implementations MAY allow them with a `Syntax` warning, matching top-to-bottom (first match wins).
 - **Transparent Scoping**: `select` does not introduce an object scope; target, pattern, condition, and result expressions all resolve in the immediately enclosing scope (sibling fields of an enclosing object first, then top-level declarations).
-- **Single-Type Unification**: All `when` and `else` branch result expressions MUST unify to a single static type across an 8-state lattice (`Int`, `Float`, `Numeric`, `String`, `Bool`, `List`, `Object<T>`, `Unknown`):
-  - Mixing `int64` and `float64` across branches unifies to `float64` and unconditionally promotes any winning `int64` branch value to `float64` (e.g., `2` becomes `2.0`).
-  - `Object` branches MUST share the exact same object type identifier (`Object<T>`).
-  - Returning a `jv` namespace from any branch is a `Composition (jv)` error.
+- **Single-Type Unification**: All `when` and `else` branch result expressions MUST unify to a single statically known type across the lattice (`Int`, `Float`, `Numeric`, `String`, `Bool`, `List`, `Object<T>`, `Unknown`):
+  - Under normative `Strict` conformance, no branch MAY have static type `Unknown`, and the final unified result MUST NOT remain ambiguous `Numeric` (unless another branch is `float64`, which resolves the result unambiguously to `float64`). Under `Permissive` policy, implementations MAY emit a `Type` warning and defer type verification to runtime evaluation of the winning branch.
+  - Mixing `int64` and `float64` across branches unifies to `float64` and promotes any winning `int64` branch value to `float64` (e.g., `2` becomes `2.0`), rejecting precision-losing `int64` $\to$ `float64` conversions under `Strict` conformance (or warning with IEEE 754 rounding under `Permissive` policy).
+  - `Object` branches MUST share the exact same object type identifier (`Object<T>`) under `Strict` conformance. Under `Permissive` policy, implementations MAY unify mixed `Object<T>` branches to `Object` at the Language Layer with a `Type` warning (intersecting and unifying shared fields recursively, degrading incompatible fields to `Unknown`) while letting the Consuming Application Layer validate the winning object.
+  - Returning a `jv` namespace from any branch is always a `Composition (jv)` error.
 - **Switch Matching**: In `select(target) { ... }`, `target` and every `when` pattern MUST be same-category scalar values (`Number`, `String`, or `Boolean`) using exact scalar equality (`==`). Comma-separated patterns in a `when` arm match left-to-right if any pattern equals `target`.
 - **Conditional Matching**: In `select { ... }`, each `when` condition MUST evaluate to Boolean and arms are tested top-to-bottom until the first `true` condition.
 
@@ -549,9 +551,9 @@ Expressions containing `select`, `&&`, and `||` follow a two-phase evaluation mo
 
 ### 10.3 Diagnostics
 
-- Diagnostics SHOULD report document identifier/path, 1-based line number, and 1-based column number whenever available.
+- Diagnostics SHOULD report severity (`Error`, `Warning`, `Info`), document identifier/path, 1-based line number, and 1-based column number whenever available.
 - Implementations MUST NOT silently ignore lexical, syntactic, import, or evaluation errors.
-- Implementations SHOULD cap reported diagnostics per run (recommended default: `5` diagnostics, configurable by the host). When the cap is exceeded, processing stops and the line `Further errors suppressed.` is appended.
+- Implementations SHOULD cap reported error diagnostics and non-fatal warning diagnostics independently per run (recommended default: `5` diagnostics each, configurable by the host), so warnings do not suppress fatal errors. When the error cap is exceeded, processing stops and the line `Further errors suppressed.` is appended.
 
 ## 11. Implementation Limits and Security Considerations
 
@@ -793,10 +795,10 @@ non-ascii       = %x80-D7FF / %xE000-10FFFF   ; Valid non-ASCII Unicode scalars
 | Category | Examples |
 | :--- | :--- |
 | `Encoding / Lexical` | Invalid UTF-8, surrogate code point, bare CR, forbidden control character, unknown escape, malformed number, `int64` literal overflow |
-| `Syntax` | Empty document, multiple declarations/fields/select-arms on one line, empty object `{}`, `select` without `when` or `else`, chained comparisons (`0 <= x < 10`), non-top-level `jv` block, postfix `.`/`[]` on non-identifier (including `select { ... }.a`), whitespace before `.`/`[` or after `.`, unclosed delimiter or interpolation brace, `select` inside interpolation |
+| `Syntax` | Empty document, multiple declarations/fields/select-arms on one line, empty object `{}`, `select` without `when` or (in `Strict`) `else`, duplicate literal `when` arms (in `Strict`), chained comparisons (`0 <= x < 10`), non-top-level `jv` block, postfix `.`/`[]` on non-identifier (including `select { ... }.a`), whitespace before `.`/`[` or after `.`, unclosed delimiter or interpolation brace, `select` inside interpolation |
 | `Declaration / Scope` | Duplicate top-level identifier, duplicate object field, undefined identifier (including in untaken `select` branches), top-level self-reference, circular dependency (including through untaken `select` branches) |
-| `Type` | Non-numeric arithmetic, mixed String + Number, list arithmetic, non-`int64` list index, field access on non-object, non-string `jv` `source` or `host`, non-Boolean `!`/`&&`/`||`/`when` condition, ordering comparison on non-Number, cross-type or non-scalar equality (`==`, `!=`, `select(target)`), `select` branch type mismatch |
-| `Evaluation / Arithmetic` | Division/modulo by zero, `int64` arithmetic overflow, non-finite `float64` (`Inf`/`NaN`), negative or out-of-bounds list index, undeclared field access |
+| `Type` | Non-numeric arithmetic, mixed String + Number, list arithmetic, non-`int64` list index, field access on non-object, non-string `jv` `source` or `host`, non-Boolean `!`/`&&`/`||`/`when` condition, ordering comparison on non-Number, cross-type or non-scalar equality (`==`, `!=`, `select(target)`), `select` branch type mismatch (including mixed `Object<T>` in `Strict`), `Unknown` or unresolved `Numeric` `select` branch type (in `Strict`) |
+| `Evaluation / Arithmetic` | Division/modulo by zero, `int64` arithmetic overflow, precision-losing `int64` $\to$ `float64` promotion (in `Strict`), unmatched `select` without `else` (in `Permissive`), non-finite `float64` (`Inf`/`NaN`), negative or out-of-bounds list index, undeclared field access |
 | `Formatting` | Invalid format specifier, `float64` passed to `d`/`i`/`u`, negative `int64` passed to `u`, `0`-pad or precision on `s`, interpolating List/Object/Namespace |
 | `Composition (jv)` | Missing/extra/duplicate `jv` field, both `source` and `host` present, empty `source`/`host`, missing document, unregistered host namespace, circular import, copying or storing a namespace |
 | `Limit` | Exceeded identifier length, nesting depth, dependency chain, import depth, collection size, `select` arm count, or string memory budget (including format width padding) |

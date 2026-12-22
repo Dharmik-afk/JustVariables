@@ -96,6 +96,20 @@ void expectErr(std::string_view src, std::string_view expectedCategory,
 #define EXPECT_ERR_AT(src, cat, substr, diagLine)                              \
 	expectErr(src, cat, substr, __LINE__, {}, diagLine)
 
+void expectStrictErr(std::string_view src, std::string_view expectedCategory,
+	std::string_view expectedSubstr, int line,
+	std::size_t expectedDiagLine = 0) {
+	jv::EvalOptions opts;
+	opts.policy = jv::PolicyMode::Strict;
+	expectErr(
+		src, expectedCategory, expectedSubstr, line, opts, expectedDiagLine);
+}
+
+#define EXPECT_STRICT_ERR(src, cat, substr)                                    \
+	expectStrictErr(src, cat, substr, __LINE__)
+#define EXPECT_STRICT_ERR_AT(src, cat, substr, diagLine)                       \
+	expectStrictErr(src, cat, substr, __LINE__, diagLine)
+
 void testUtf8BomLineEndingsAndControls() {
 	// Leading BOM stripped cleanly
 	{
@@ -1072,11 +1086,6 @@ e = select {
   }
   else => 1
 }
-items = [2]
-f = select {
-  when true => items[0]
-  else => 3.5
-}
 obj = select {
   when true => cfg {
     port = 80
@@ -1092,13 +1101,41 @@ obj_port = obj.port
 	CHECK(doc.find("c")->isFloat() && doc.find("c")->asFloat() == 2.0);
 	CHECK(doc.find("d")->isFloat() && doc.find("d")->asFloat() == 2.0);
 	CHECK(doc.find("e")->isFloat() && doc.find("e")->asFloat() == 1.0);
-	CHECK(doc.find("f")->isFloat() && doc.find("f")->asFloat() == 2.0);
 	CHECK(doc.find("obj_port")->isInt() && doc.find("obj_port")->asInt() == 80);
 
-	// Unknown (float64 at runtime) unified with Int fails runtime check.
-	EXPECT_ERR("items = [2.5]\nx = select {\n  when true => items[0]\n  else "
-			   "=> 2\n}\n",
-		"Type", "expected int64");
+	// Unknown branch types are rejected statically in Strict and deferred to
+	// runtime in Permissive (default).
+	{
+		const char *unknownMixedSrc =
+			"items = [2]\nf = select {\n  when true => items[0]\n  else => "
+			"3.5\n}\n";
+		EXPECT_STRICT_ERR(unknownMixedSrc, "Type", "Unknown");
+
+		auto permDoc = parseOk(unknownMixedSrc);
+		CHECK(permDoc.find("f")->isFloat() &&
+			permDoc.find("f")->asFloat() == 2.0);
+		CHECK(permDoc.warnings.size() == 1);
+		CHECK(permDoc.warnings.front().severity ==
+			jv::DiagnosticSeverity::Warning);
+		CHECK(permDoc.warnings.front().category == "Type");
+	}
+	{
+		const char *unknownMismatchSrc =
+			"items = [2.5]\nx = select {\n  when true => items[0]\n  else "
+			"=> 2\n}\n";
+		EXPECT_STRICT_ERR(unknownMismatchSrc, "Type", "Unknown");
+
+		auto res = jv::parseString(unknownMismatchSrc, "<test>");
+		CHECK(!res.has_value());
+		if (!res) {
+			CHECK(res.error().diagnostics.size() == 1);
+			CHECK(res.error().diagnostics.front().category == "Type");
+			CHECK(res.error().format().find("expected int64") !=
+				std::string::npos);
+			CHECK(res.error().warnings.size() == 1);
+			CHECK(res.error().warnings.front().category == "Type");
+		}
+	}
 }
 
 void testComparisonsAndLogicalOperators() {
@@ -1182,9 +1219,9 @@ ratio = select {
 }
 has = false
 items = []
-first = select {
-  when has => items[0]
-  else => "none"
+first_ok = select {
+  when has => items[0] == "ok"
+  else => false
 }
 n = -1
 fmt_u = select {
@@ -1204,19 +1241,39 @@ obj_guard = select {
 base_cfg = defs {
   host = "localhost"
 }
-opt_port = select {
-  when false => base_cfg.port
-  else => 8080
+opt_host = select {
+  when true => base_cfg.host
+  else => "127.0.0.1"
 }
 )");
 		CHECK(doc.find("ratio")->isFloat() &&
 			doc.find("ratio")->asFloat() == 0.0);
-		CHECK(doc.getString("first") == "none");
+		CHECK(doc.getBool("first_ok") == false);
 		CHECK(doc.getString("fmt_u") == "neg");
 		CHECK(doc.getBool("sc_and") == false);
 		CHECK(doc.getBool("sc_or") == true);
 		CHECK(doc.find("obj_guard")->asObject().getInt("bad") == 1);
+		CHECK(doc.getString("opt_host") == "localhost");
+	}
+
+	// Untaken Unknown branches (list index and missing object field) fail in
+	// Strict and warn + short-circuit in Permissive (default).
+	{
+		const char *untakenUnknownSrc =
+			"has = false\n"
+			"items = []\n"
+			"first = select {\n  when has => items[0]\n  else => \"none\"\n}\n"
+			"base_cfg = defs {\n  host = \"localhost\"\n}\n"
+			"opt_port = select {\n  when false => base_cfg.port\n  else => "
+			"8080\n}\n";
+		EXPECT_STRICT_ERR_AT(untakenUnknownSrc, "Type", "Unknown", 4);
+
+		auto doc = parseOk(untakenUnknownSrc);
+		CHECK(doc.getString("first") == "none");
 		CHECK(doc.getInt("opt_port") == 8080);
+		CHECK(doc.warnings.size() == 2);
+		CHECK(doc.warnings[0].category == "Type");
+		CHECK(doc.warnings[1].category == "Type");
 	}
 
 	// Static errors caught even inside untaken branches / right-hand operands.
@@ -1235,8 +1292,9 @@ opt_port = select {
 		"Declaration / Scope", "circular dependency", 1);
 	EXPECT_ERR_AT("x = select {\n  when true => \"8080\"\n  else => 443\n}\n",
 		"Type", "mismatch", 3);
-	EXPECT_ERR_AT("x = select {\n  when true => s3 { a = 1 }\n  else => fs { a "
-				  "= 1 }\n}\n",
+	EXPECT_STRICT_ERR_AT(
+		"x = select {\n  when true => s3 { a = 1 }\n  else => fs { a "
+		"= 1 }\n}\n",
 		"Type", "Object<s3> vs Object<fs>", 3);
 	EXPECT_ERR_AT(
 		"x = select {\n  when false => \"{1.5:d}\"\n  else => \"ok\"\n}\n",
@@ -1311,7 +1369,7 @@ s = "{select}"
 
 	// Syntax errors
 	EXPECT_ERR("o = select { a = 1 }\n", "Syntax", "'when'");
-	EXPECT_ERR("x = select {\n  when true => 1\n}\n", "Syntax", "else");
+	EXPECT_STRICT_ERR("x = select {\n  when true => 1\n}\n", "Syntax", "else");
 	EXPECT_ERR("x = select {\n  else => 1\n}\n", "Syntax", "when");
 	EXPECT_ERR("x = select {}\n", "Syntax", "when");
 	EXPECT_ERR(
@@ -1344,10 +1402,11 @@ s = "{select}"
 	EXPECT_ERR(
 		"x = \"{select {\n  when true => 1\n  else => 2\n}}\"\n", "Syntax", "");
 
-	// Schema & host object type rejection for 'select'
-	{
+	// Schema & host object type rejection for 'select' (in both Strict and
+	// Permissive modes)
+	for (auto mode : {jv::PolicyMode::Strict, jv::PolicyMode::Permissive}) {
 		jv::Parser p;
-		p.registerObject("select");
+		p.withPolicy(mode).registerObject("select");
 		expectErr("x = 1\n", "Schema", "invalid object schema", __LINE__,
 			p.options());
 	}
@@ -1366,17 +1425,19 @@ s = "{select}"
 	{
 		jv::EvalOptions opts;
 		opts.limits.maxSelectArms = 2;
-		auto ok = parseOk("x = select {\n"
-						  "  when false => 1\n"
-						  "  when false => 2\n"
+		auto ok = parseOk("a = 0\n"
+						  "x = select {\n"
+						  "  when a == 1 => 1\n"
+						  "  when a == 2 => 2\n"
 						  "  else => 3\n"
 						  "}\n",
 			opts);
 		CHECK(ok.getInt("x") == 3);
-		expectErr("x = select {\n"
-				  "  when false => 1\n"
-				  "  when false => 2\n"
-				  "  when false => 3\n"
+		expectErr("a = 0\n"
+				  "x = select {\n"
+				  "  when a == 1 => 1\n"
+				  "  when a == 2 => 2\n"
+				  "  when a == 3 => 3\n"
 				  "  else => 4\n"
 				  "}\n",
 			"Limit", "maximum arm count", __LINE__, opts);
@@ -1389,6 +1450,395 @@ s = "{select}"
 				  "}) {\n  when 1 => 1\n  else => 0\n"
 				  "}) {\n  when 1 => 1\n  else => 0\n}\n",
 			"Limit", "nesting depth", __LINE__, opts);
+	}
+}
+
+void testPolicyStrictVsPermissiveAndWarnings() {
+	// Default policy is Permissive; fluent builder switches to Strict.
+	{
+		jv::EvalOptions defaultOpts;
+		CHECK(defaultOpts.policy == jv::PolicyMode::Permissive);
+		jv::Parser parser;
+		CHECK(parser.options().policy == jv::PolicyMode::Permissive);
+		parser.withPolicy(jv::PolicyMode::Strict);
+		CHECK(parser.options().policy == jv::PolicyMode::Strict);
+	}
+
+	jv::Parser strictParser;
+	strictParser.withPolicy(jv::PolicyMode::Strict);
+	jv::Parser permParser; // default Permissive
+
+	// 1. Missing 'else' in select
+	{
+		const char *switchNoElse =
+			"env = \"prod\"\nport = select(env) {\n  when \"prod\" => 443\n}\n";
+		EXPECT_STRICT_ERR_AT(switchNoElse, "Syntax", "else", 4);
+
+		auto ok = permParser.parseString(switchNoElse, "<test>");
+		CHECK(ok.has_value());
+		if (ok) {
+			CHECK(ok->getInt("port") == 443);
+			CHECK(ok->warnings.size() == 1);
+			CHECK(ok->warnings[0].severity == jv::DiagnosticSeverity::Warning);
+			CHECK(ok->warnings[0].category == "Syntax");
+			CHECK(ok->warnings[0].location.line == 2);
+			CHECK(ok->warnings[0].format().find("warning: [Syntax]") !=
+				std::string::npos);
+		}
+
+		const char *unmatchedNoElse =
+			"env = \"dev\"\nport = select(env) {\n  when \"prod\" => 443\n}\n";
+		auto failRes = permParser.parseString(unmatchedNoElse, "<test>");
+		CHECK(!failRes.has_value());
+		if (!failRes) {
+			CHECK(failRes.error().diagnostics.size() == 1);
+			CHECK(failRes.error().diagnostics[0].severity ==
+				jv::DiagnosticSeverity::Error);
+			CHECK(failRes.error().diagnostics[0].category ==
+				"Evaluation / Arithmetic");
+			CHECK(
+				failRes.error().format().find("warning:") == std::string::npos);
+			CHECK(failRes.error().warnings.size() == 1);
+			CHECK(failRes.error().warnings[0].category == "Syntax");
+		}
+
+		// Untaken inner select missing 'else' only warns in Permissive.
+		const char *untakenNoElse = "x = select {\n"
+									"  when true => 1\n"
+									"  else => select {\n"
+									"    when false => 2\n"
+									"  }\n"
+									"}\n";
+		auto untakenOk = permParser.parseString(untakenNoElse, "<test>");
+		CHECK(untakenOk.has_value());
+		if (untakenOk) {
+			CHECK(untakenOk->getInt("x") == 1);
+			CHECK(untakenOk->warnings.size() == 1);
+			CHECK(untakenOk->warnings[0].category == "Syntax");
+		}
+
+		// Still invalid in Permissive: empty select, else-only, unclosed '{'.
+		expectErr("x = select {}\n", "Syntax", "when", __LINE__,
+			permParser.options());
+		expectErr("x = select {\n  else => 1\n}\n", "Syntax", "when", __LINE__,
+			permParser.options());
+		expectErr("x = select {\n  when true => 1\n", "Syntax", "unclosed",
+			__LINE__, permParser.options());
+	}
+
+	// 2. Unknown and unresolved Numeric branch types
+	{
+		const char *ambiguousNumeric =
+			"has = false\nitems = [1.5]\n"
+			"v = select {\n  when has => items[0] + 1\n  else => 0\n}\n";
+		EXPECT_STRICT_ERR_AT(ambiguousNumeric, "Type", "Numeric", 5);
+
+		auto permRes = permParser.parseString(ambiguousNumeric, "<test>");
+		CHECK(permRes.has_value());
+		if (permRes) {
+			CHECK(permRes->getInt("v") == 0);
+			CHECK(permRes->warnings.size() == 1);
+			CHECK(permRes->warnings[0].category == "Type");
+		}
+
+		// Numeric + Float resolves unambiguously to float64 even in Strict.
+		auto strictNumericFloat = strictParser.parseString(
+			"has = true\nitems = [2]\n"
+			"v = select {\n  when has => items[0] + 1\n  else => 1.5\n}\n",
+			"<test>");
+		CHECK(strictNumericFloat.has_value());
+		if (strictNumericFloat) {
+			CHECK(strictNumericFloat->find("v")->isFloat());
+			CHECK(strictNumericFloat->find("v")->asFloat() == 3.0);
+		}
+
+		// All-Unknown select succeeds in Permissive via finalizeSelectValue.
+		auto allUnknown = permParser.parseString(
+			"a = true\nitems = [42, \"fallback\"]\n"
+			"v = select {\n  when a => items[0]\n  else => items[1]\n}\n",
+			"<test>");
+		CHECK(allUnknown.has_value());
+		if (allUnknown) {
+			CHECK(allUnknown->getInt("v") == 42);
+			CHECK(allUnknown->warnings.size() == 2);
+		}
+		EXPECT_STRICT_ERR(
+			"a = true\nitems = [42, \"fallback\"]\n"
+			"v = select {\n  when a => items[0]\n  else => items[1]\n}\n",
+			"Type", "Unknown");
+	}
+
+	// 3. Duplicate literal 'when' arms (switch + conditional)
+	{
+		const char *dupCases[] = {
+			"x = select(\"a\") {\n  when \"a\" => 1\n  when \"a\" => 2\n  "
+			"else => 3\n}\n",
+			"x = select(\"a\") {\n  when \"a\", \"a\" => 1\n  else => 2\n}\n",
+			"x = select(\"a\") {\n  when \"a\" => 1\n  when `a` => 2\n  else "
+			"=> 3\n}\n",
+			"x = select(1) {\n  when 1 => \"int\"\n  when 1.0 => \"flt\"\n  "
+			"else => \"o\"\n}\n",
+			"x = select(0) {\n  when 0 => \"z\"\n  when -0.0 => \"nz\"\n  "
+			"else => \"o\"\n}\n",
+			"x = select(1) {\n  when --1 => \"a\"\n  when (1) => \"b\"\n  "
+			"else => \"c\"\n}\n",
+			"x = select {\n  when true => 1\n  when true => 2\n  else => "
+			"3\n}\n",
+			"x = select {\n  when false => 1\n  when false => 2\n  else => "
+			"3\n}\n",
+		};
+		for (const char *src : dupCases) {
+			EXPECT_STRICT_ERR(src, "Syntax", "duplicate literal");
+			auto ok = permParser.parseString(src, "<test>");
+			CHECK(ok.has_value());
+			if (ok) {
+				CHECK(ok->warnings.size() == 1);
+				CHECK(ok->warnings[0].category == "Syntax");
+			}
+		}
+
+		// First match wins in Permissive.
+		auto firstWins = permParser.parseString(
+			"x = select(1.0) {\n  when 1 => \"first\"\n  when 1.0 => "
+			"\"second\"\n  else => \"else\"\n}\n",
+			"<test>");
+		CHECK(firstWins.has_value());
+		if (firstWins)
+			CHECK(firstWins->getString("x") == "first");
+
+		// Distinct large ints/floats are NOT false duplicates (bounds check).
+		auto distinctBig = parseOk("x = select(9007199254740993) {\n"
+								   "  when 9007199254740992.0 => \"p53\"\n"
+								   "  when 9007199254740993 => \"exact\"\n"
+								   "  when 9223372036854775807 => \"imax\"\n"
+								   "  when 9223372036854775808.0 => \"p63\"\n"
+								   "  else => \"miss\"\n"
+								   "}\n",
+			strictParser.options());
+		CHECK(distinctBig.getString("x") == "exact");
+		CHECK(distinctBig.warnings.empty());
+	}
+
+	// 4. Mixed Object<T> branches + Layer 3 ObjectSchema validation
+	{
+		const char *mixedObjSrc = "cloud = true\n"
+								  "store = select {\n"
+								  "  when cloud => s3_store {\n"
+								  "    bucket = \"b\"\n"
+								  "    timeout = 30\n"
+								  "    rate = 2\n"
+								  "  }\n"
+								  "  else => file_store {\n"
+								  "    path = \"/tmp\"\n"
+								  "    timeout = \"30s\"\n"
+								  "    rate = 2.5\n"
+								  "  }\n"
+								  "}\n"
+								  "t_ok = store.timeout + 1\n"
+								  "r_num = store.rate + 1\n";
+		EXPECT_STRICT_ERR(
+			mixedObjSrc, "Type", "Object<s3_store> vs Object<file_store>");
+
+		auto permRes = permParser.parseString(mixedObjSrc, "<test>");
+		CHECK(permRes.has_value());
+		if (permRes) {
+			CHECK(permRes->findObject("store", "s3_store") != nullptr);
+			CHECK(permRes->getInt("t_ok") == 31);
+			CHECK(permRes->getInt("r_num") == 3);
+			CHECK(permRes->warnings.size() == 1);
+			CHECK(permRes->warnings[0].category == "Type");
+		}
+
+		// When file_store wins, store.timeout ("30s") + 1 fails at runtime.
+		auto permFailField =
+			permParser.parseString("cloud = false\n"
+								   "store = select {\n"
+								   "  when cloud => s3_store {\n"
+								   "    bucket = \"b\"\n"
+								   "    timeout = 30\n"
+								   "    rate = 2\n"
+								   "  }\n"
+								   "  else => file_store {\n"
+								   "    path = \"/tmp\"\n"
+								   "    timeout = \"30s\"\n"
+								   "    rate = 2.5\n"
+								   "  }\n"
+								   "}\n"
+								   "t_bad = store.timeout + 1\n",
+				"<test>");
+		CHECK(!permFailField.has_value());
+		if (!permFailField) {
+			CHECK(permFailField.error().diagnostics.front().category == "Type");
+			CHECK(permFailField.error().warnings.size() == 1);
+		}
+
+		// Layer 3 ObjectSchema validates only the winning object in Permissive.
+		jv::Parser schemaPerm;
+		schemaPerm.withPolicy(jv::PolicyMode::Permissive)
+			.registerObject("s3_store")
+			.require("bucket", jv::Value::Kind::String);
+
+		const char *winningValid =
+			"cloud = true\n"
+			"store = select {\n"
+			"  when cloud => s3_store {\n    bucket = \"b\"\n  }\n"
+			"  else => unregistered_store {\n    path = \"/tmp\"\n  }\n"
+			"}\n";
+		auto winOk = schemaPerm.parseString(winningValid, "<test>");
+		CHECK(winOk.has_value());
+		if (winOk) {
+			CHECK(winOk->findObject("store", "s3_store") != nullptr);
+			CHECK(winOk->warnings.size() == 1);
+		}
+
+		const char *winningInvalid =
+			"cloud = true\n"
+			"store = select {\n"
+			"  when cloud => s3_store {\n    bucket = 123\n  }\n"
+			"  else => unregistered_store {\n    path = \"/tmp\"\n  }\n"
+			"}\n";
+		auto winFail = schemaPerm.parseString(winningInvalid, "<test>");
+		CHECK(!winFail.has_value());
+		if (!winFail) {
+			CHECK(winFail.error().diagnostics.front().category == "Schema");
+			CHECK(winFail.error().warnings.size() == 1);
+			CHECK(winFail.error().warnings[0].category == "Type");
+		}
+
+		// Object vs non-Object remains Type Error in Permissive.
+		expectErr("x = select {\n  when true => s3_store { a = 1 }\n  else => "
+				  "\"str\"\n}\n",
+			"Type", "mismatch", __LINE__, permParser.options());
+	}
+
+	// 5. int64 -> float64 precision loss
+	{
+		const char *lossCases[] = {
+			"x = 9007199254740993 / 1\n",
+			"x = 9007199254740993 + 0.0\n",
+			"x = 9223372036854775807 * 1.0\n",
+			"x = 9007199254740993 // 2.0\n",
+			"x = 9007199254740993 % 2.0\n",
+			"x = select {\n  when true => 9007199254740993\n  else => 1.5\n}\n",
+		};
+		for (const char *src : lossCases) {
+			EXPECT_STRICT_ERR(
+				src, "Evaluation / Arithmetic", "loses precision");
+			auto ok = permParser.parseString(src, "<test>");
+			CHECK(ok.has_value());
+			if (ok) {
+				CHECK(ok->find("x")->isFloat());
+				CHECK(ok->warnings.size() == 1);
+				CHECK(ok->warnings[0].category == "Evaluation / Arithmetic");
+			}
+		}
+
+		// Zero-divisor checks take precedence over precision loss.
+		EXPECT_STRICT_ERR("x = 9007199254740993 / 0\n",
+			"Evaluation / Arithmetic", "division by zero");
+		EXPECT_STRICT_ERR("x = 9007199254740993 // 0.0\n",
+			"Evaluation / Arithmetic", "floor division by zero");
+		EXPECT_STRICT_ERR("x = 9007199254740993 % 0.0\n",
+			"Evaluation / Arithmetic", "modulo by zero");
+
+		// Exact integers (including exact powers/multiples outside +-2^53),
+		// format specifiers, and untaken branches do not trigger precision
+		// loss.
+		auto exactDoc = parseOk(
+			"a = 9007199254740992 / 2.0\n"
+			"b = 9007199254740994 / 2.0\n"
+			"c = -9223372036854775808 / 2.0\n"
+			"d = select {\n  when false => 9007199254740993\n  else => 1.5\n}\n"
+			"s = \"{9007199254740993:.0f}\"\n",
+			strictParser.options());
+		CHECK(exactDoc.find("a")->asFloat() == 4503599627370496.0);
+		CHECK(exactDoc.find("b")->asFloat() == 4503599627370497.0);
+		CHECK(exactDoc.find("c")->asFloat() == -4611686018427387904.0);
+		CHECK(exactDoc.find("d")->asFloat() == 1.5);
+		CHECK(exactDoc.warnings.empty());
+	}
+
+	// 6. Core invariants never relaxed in Permissive mode
+	{
+		expectErr("x = select {\n  when true => 1\n  else => missing_var\n}\n",
+			"Declaration / Scope", "undefined", __LINE__, permParser.options());
+		expectErr("x = select {\n  when false => x\n  else => 1\n}\n",
+			"Declaration / Scope", "circular", __LINE__, permParser.options());
+		expectErr("x = select {\n  when false => \"{1.5:d}\"\n  else => "
+				  "\"ok\"\n}\n",
+			"Formatting", "requires int64", __LINE__, permParser.options());
+		expectErr("x = 1 == \"1\"\n", "Type", "compare", __LINE__,
+			permParser.options());
+		{
+			jv::Parser hostPerm;
+			hostPerm.withPolicy(jv::PolicyMode::Permissive)
+				.addHostNamespace("env")
+				.set("a", jv::Value::makeInt(1));
+			expectErr("ns = jv { host = \"env\" }\n"
+					  "x = select {\n  when true => 1\n  else => ns\n}\n",
+				"Composition (jv)", "first-class", __LINE__,
+				hostPerm.options());
+		}
+		auto exactPerm =
+			parseOk("eq = 9007199254740993 == 9007199254740992.0\n",
+				permParser.options());
+		CHECK(exactPerm.getBool("eq") == false);
+	}
+
+	// 7. Independent diagnostic capping & imported document warning propagation
+	{
+		auto sixWarnings =
+			permParser.parseString("w1 = select {\n  when true => 1\n}\n"
+								   "w2 = select {\n  when true => 1\n}\n"
+								   "w3 = select {\n  when true => 1\n}\n"
+								   "w4 = select {\n  when true => 1\n}\n"
+								   "w5 = select {\n  when true => 1\n}\n"
+								   "w6 = select {\n  when true => 1\n}\n",
+				"<test>");
+		CHECK(sixWarnings.has_value());
+		if (sixWarnings) {
+			CHECK(sixWarnings->warnings.size() == 5);
+			CHECK(sixWarnings->warningsTruncated);
+		}
+
+		// 5 warnings + 1 error with maxDiagnostics=5 must NOT suppress the
+		// fatal error or stop evaluation.
+		auto fiveWarnOneErr =
+			permParser.parseString("w1 = select {\n  when true => 1\n}\n"
+								   "w2 = select {\n  when true => 1\n}\n"
+								   "w3 = select {\n  when true => 1\n}\n"
+								   "w4 = select {\n  when true => 1\n}\n"
+								   "w5 = select {\n  when true => 1\n}\n"
+								   "bad = 1 / 0\n",
+				"<test>");
+		CHECK(!fiveWarnOneErr.has_value());
+		if (!fiveWarnOneErr) {
+			CHECK(fiveWarnOneErr.error().diagnostics.size() == 1);
+			CHECK(!fiveWarnOneErr.error().truncated);
+			CHECK(fiveWarnOneErr.error().diagnostics[0].category ==
+				"Evaluation / Arithmetic");
+			CHECK(fiveWarnOneErr.error().warnings.size() == 5);
+			CHECK(!fiveWarnOneErr.error().warningsTruncated);
+		}
+
+		// Diamond import propagates sub.jv warning once with sub.jv location.
+		ScopedTempDir tmp("policy_import");
+		writeTextFile(
+			tmp.path / "sub.jv", "val = select {\n  when true => 7\n}\n");
+		writeTextFile(tmp.path / "main.jv",
+			"a = jv {\n  source = \"sub.jv\"\n}\n"
+			"b = jv {\n  source = \"sub.jv\"\n}\n"
+			"res = a.val + b.val\n");
+		jv::Parser impPerm;
+		impPerm.withPolicy(jv::PolicyMode::Permissive).sandboxRoot(tmp.path);
+		auto impDoc = impPerm.parseFile(tmp.path / "main.jv");
+		CHECK(impDoc.has_value());
+		if (impDoc) {
+			CHECK(impDoc->getInt("res") == 14);
+			CHECK(impDoc->warnings.size() == 1);
+			CHECK(impDoc->warnings[0].location.document.find("sub.jv") !=
+				std::string::npos);
+		}
 	}
 }
 
@@ -1409,6 +1859,7 @@ int main() {
 	testComparisonsAndLogicalOperators();
 	testSelectShortCircuitAndStaticErrors();
 	testSelectSyntaxKeywordsSchemasAndLimits();
+	testPolicyStrictVsPermissiveAndWarnings();
 
 	if (g_failures != 0) {
 		std::cerr << g_failures << " test(s) failed.\n";

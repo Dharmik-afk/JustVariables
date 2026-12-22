@@ -196,10 +196,11 @@ StaticType staticTypeFromValue(const Value &v) {
 std::shared_ptr<const std::unordered_map<std::string, StaticType>>
 intersectObjectFields(
 	const std::shared_ptr<const std::unordered_map<std::string, StaticType>> &a,
-	const std::shared_ptr<const std::unordered_map<std::string, StaticType>>
-		&b);
+	const std::shared_ptr<const std::unordered_map<std::string, StaticType>> &b,
+	const PolicyRules &rules);
 
-StaticType unifyObjectFieldType(const StaticType &a, const StaticType &b) {
+StaticType unifyObjectFieldType(
+	const StaticType &a, const StaticType &b, const PolicyRules &rules) {
 	if (a.kind == StaticType::Kind::Unknown ||
 		b.kind == StaticType::Kind::Unknown) {
 		return StaticType{StaticType::Kind::Unknown};
@@ -212,12 +213,18 @@ StaticType unifyObjectFieldType(const StaticType &a, const StaticType &b) {
 	if (a.kind != b.kind)
 		return StaticType{StaticType::Kind::Unknown};
 	if (a.kind == StaticType::Kind::Object) {
-		if (a.objectType != b.objectType)
-			return StaticType{StaticType::Kind::Unknown};
+		if (a.objectType != b.objectType) {
+			if (rules.requireSameObjectBranchType)
+				return StaticType{StaticType::Kind::Unknown};
+			StaticType out;
+			out.kind = StaticType::Kind::Object;
+			out.fields = intersectObjectFields(a.fields, b.fields, rules);
+			return out;
+		}
 		StaticType out;
 		out.kind = StaticType::Kind::Object;
 		out.objectType = a.objectType;
-		out.fields = intersectObjectFields(a.fields, b.fields);
+		out.fields = intersectObjectFields(a.fields, b.fields, rules);
 		return out;
 	}
 	return a;
@@ -226,21 +233,22 @@ StaticType unifyObjectFieldType(const StaticType &a, const StaticType &b) {
 std::shared_ptr<const std::unordered_map<std::string, StaticType>>
 intersectObjectFields(
 	const std::shared_ptr<const std::unordered_map<std::string, StaticType>> &a,
-	const std::shared_ptr<const std::unordered_map<std::string, StaticType>>
-		&b) {
+	const std::shared_ptr<const std::unordered_map<std::string, StaticType>> &b,
+	const PolicyRules &rules) {
 	if (!a || !b)
 		return nullptr;
 	auto out = std::make_shared<std::unordered_map<std::string, StaticType>>();
 	for (const auto &[name, typeA] : *a) {
 		auto it = b->find(name);
 		if (it != b->end())
-			out->emplace(name, unifyObjectFieldType(typeA, it->second));
+			out->emplace(name, unifyObjectFieldType(typeA, it->second, rules));
 	}
 	return out;
 }
 
-std::optional<StaticType> unifyBranchTypes(
-	const StaticType &a, const StaticType &b) {
+std::optional<StaticType> unifyBranchTypes(const StaticType &a,
+	const StaticType &b, const PolicyRules &rules, bool &mixedObjectTypes) {
+	mixedObjectTypes = false;
 	if (a.kind == StaticType::Kind::Unknown) {
 		if (b.kind == StaticType::Kind::Object)
 			return StaticType{StaticType::Kind::Object, b.objectType, nullptr};
@@ -263,12 +271,19 @@ std::optional<StaticType> unifyBranchTypes(
 	if (a.kind != b.kind)
 		return std::nullopt;
 	if (a.kind == StaticType::Kind::Object) {
-		if (a.objectType != b.objectType)
-			return std::nullopt;
+		if (a.objectType != b.objectType) {
+			if (rules.requireSameObjectBranchType)
+				return std::nullopt;
+			mixedObjectTypes = true;
+			StaticType out;
+			out.kind = StaticType::Kind::Object;
+			out.fields = intersectObjectFields(a.fields, b.fields, rules);
+			return out;
+		}
 		StaticType out;
 		out.kind = StaticType::Kind::Object;
 		out.objectType = a.objectType;
-		out.fields = intersectObjectFields(a.fields, b.fields);
+		out.fields = intersectObjectFields(a.fields, b.fields, rules);
 		return out;
 	}
 	return a;
@@ -352,11 +367,92 @@ bool isWithinSandbox(const std::filesystem::path &target,
 	return true;
 }
 
+struct SeenLiterals {
+	std::unordered_set<std::int64_t> ints;
+	std::unordered_set<double> nonIntFloats;
+	std::unordered_set<std::string> strings;
+	bool seenTrue = false;
+	bool seenFalse = false;
+
+	bool insert(const Value &v) {
+		if (v.isInt())
+			return ints.insert(v.asInt()).second;
+		if (v.isFloat()) {
+			constexpr double kMinInt64AsDouble = -9223372036854775808.0;
+			constexpr double kPow2_63 = 9223372036854775808.0;
+			const double d = (v.asFloat() == 0.0) ? 0.0 : v.asFloat();
+			if (std::isfinite(d) && std::trunc(d) == d &&
+				d >= kMinInt64AsDouble && d < kPow2_63) {
+				return ints.insert(static_cast<std::int64_t>(d)).second;
+			}
+			return nonIntFloats.insert(d).second;
+		}
+		if (v.isString())
+			return strings.insert(v.asString()).second;
+		if (v.isBool()) {
+			if (v.asBool()) {
+				if (seenTrue)
+					return false;
+				seenTrue = true;
+				return true;
+			}
+			if (seenFalse)
+				return false;
+			seenFalse = true;
+			return true;
+		}
+		return true;
+	}
+};
+
+std::optional<Value> extractLiteralScalar(const ExprAst &expr) {
+	return std::visit(
+		[](const auto &node) -> std::optional<Value> {
+			using T = std::decay_t<decltype(node)>;
+			if constexpr (std::is_same_v<T, IntExprAst>) {
+				return Value::makeInt(node.value);
+			} else if constexpr (std::is_same_v<T, FloatExprAst>) {
+				return Value::makeFloat(node.value);
+			} else if constexpr (std::is_same_v<T, BoolExprAst>) {
+				return Value::makeBool(node.value);
+			} else if constexpr (std::is_same_v<T, StrLitExprAst>) {
+				return Value::makeString(node.text);
+			} else if constexpr (std::is_same_v<T, InterpStrExprAst>) {
+				std::string text;
+				for (const auto &piece : node.pieces) {
+					if (piece.isInterp)
+						return std::nullopt;
+					text.append(piece.literal);
+				}
+				return Value::makeString(std::move(text));
+			} else if constexpr (std::is_same_v<T, UnaryExprAst>) {
+				auto inner = extractLiteralScalar(*node.rhs);
+				if (!inner.has_value() || !inner->isNumber())
+					return std::nullopt;
+				if (node.op == '+')
+					return inner;
+				if (inner->isInt()) {
+					auto neg = checkedSubInt64(0, inner->asInt());
+					if (!neg.has_value())
+						return std::nullopt;
+					return Value::makeInt(*neg);
+				}
+				return Value::makeFloat(-inner->asFloat());
+			} else {
+				return std::nullopt;
+			}
+		},
+		expr.data);
+}
+
 class Evaluator {
   public:
 	Evaluator(const EvalOptions &options, std::vector<Diagnostic> &diags,
-		bool &truncated)
-		: options_(options), diags_(diags), truncated_(truncated) {}
+		bool &truncated, std::vector<Diagnostic> &warnings,
+		bool &warningsTruncated)
+		: options_(options), rules_(resolvePolicy(options.policy)),
+		  diags_(diags), truncated_(truncated), warnings_(warnings),
+		  warningsTruncated_(warningsTruncated) {}
 
 	std::shared_ptr<DocInstance> loadAndEvalFile(
 		const std::filesystem::path &path,
@@ -485,6 +581,34 @@ class Evaluator {
 			Diagnostic{std::move(category), std::move(msg), std::move(loc)});
 	}
 
+	void addWarning(std::string category, std::string msg, SourceLocation loc) {
+		if (warnings_.size() >= options_.limits.maxDiagnostics) {
+			warningsTruncated_ = true;
+			return;
+		}
+		warnings_.push_back(Diagnostic{std::move(category), std::move(msg),
+			std::move(loc), DiagnosticSeverity::Warning});
+	}
+
+	std::optional<double> convertIntToFloat(
+		std::int64_t n, const SourceLocation &loc) {
+		constexpr std::int64_t kExactIntLimit = 1LL << 53;
+		const double d = static_cast<double>(n);
+		if ((n < -kExactIntLimit || n > kExactIntLimit) &&
+			compareIntFloat(n, d) != std::strong_ordering::equal) {
+			if (rules_.rejectIntToFloatPrecisionLoss) {
+				addDiag("Evaluation / Arithmetic",
+					"int64 to float64 conversion loses precision", loc);
+				return std::nullopt;
+			}
+			addWarning("Evaluation / Arithmetic",
+				"int64 to float64 conversion loses precision (IEEE 754 "
+				"rounding applied)",
+				loc);
+		}
+		return d;
+	}
+
 	bool atDiagCap() const noexcept { return truncated_; }
 
 	bool reserveStringMemory(std::size_t bytes, const SourceLocation &loc) {
@@ -519,8 +643,9 @@ class Evaluator {
 		doc->logicalDir = logicalDir;
 		doc->displayName = displayName;
 
-		if (!parseDocument(tokens, displayName, options_.limits, doc->ast,
-				diags_, truncated_)) {
+		if (!parseDocument(tokens, displayName, options_.limits,
+				options_.policy, doc->ast, diags_, truncated_, warnings_,
+				warningsTruncated_)) {
 			return nullptr;
 		}
 
@@ -1105,6 +1230,9 @@ class Evaluator {
 
 	std::optional<StaticType> staticCheckSelect(
 		DocInstance &doc, ObjectFrame *objFrame, const SelectExprAst &node) {
+		if (auto it = selectTypes_.find(&node); it != selectTypes_.end())
+			return it->second;
+
 		std::optional<StaticType> targetType;
 		if (node.target != nullptr) {
 			targetType = staticCheckExpr(doc, objFrame, *node.target);
@@ -1119,7 +1247,78 @@ class Evaluator {
 			}
 		}
 
+		SeenLiterals seenLiterals;
+		std::unordered_set<std::string> seenObjectTypes;
 		std::optional<StaticType> unified;
+
+		auto checkDuplicateLiteral = [&](const ExprAst &expr) -> bool {
+			auto lit = extractLiteralScalar(expr);
+			if (!lit.has_value() || seenLiterals.insert(*lit))
+				return true;
+			if (rules_.rejectDuplicateLiteralArms) {
+				addDiag("Syntax",
+					"duplicate literal 'when' arm in select expression",
+					expr.loc);
+				return false;
+			}
+			addWarning("Syntax",
+				"duplicate literal 'when' arm in select expression (first "
+				"match "
+				"wins)",
+				expr.loc);
+			return true;
+		};
+
+		auto mergeSelectBranch = [&](StaticType branchType,
+									 const SourceLocation &loc) -> bool {
+			if (branchType.kind == StaticType::Kind::Unknown) {
+				if (rules_.rejectUnknownBranchType) {
+					addDiag("Type",
+						"select branch type cannot be statically determined "
+						"(got Unknown)",
+						loc);
+					return false;
+				}
+				addWarning("Type",
+					"select branch has Unknown static type; type check "
+					"deferred to runtime",
+					loc);
+			}
+			if (!unified.has_value()) {
+				if (branchType.kind == StaticType::Kind::Object &&
+					!branchType.objectType.empty()) {
+					seenObjectTypes.insert(branchType.objectType);
+				}
+				unified = std::move(branchType);
+				return true;
+			}
+			bool mixedObj = false;
+			auto merged =
+				unifyBranchTypes(*unified, branchType, rules_, mixedObj);
+			if (!merged.has_value()) {
+				addDiag("Type",
+					"select branch type mismatch (" + unified->displayName() +
+						" vs " + branchType.displayName() + ")",
+					loc);
+				return false;
+			}
+			if (mixedObj) {
+				if (branchType.objectType.empty() ||
+					seenObjectTypes.insert(branchType.objectType).second) {
+					addWarning("Type",
+						"select branches mix distinct object types (" +
+							unified->displayName() + " vs " +
+							branchType.displayName() + ")",
+						loc);
+				}
+			} else if (branchType.kind == StaticType::Kind::Object &&
+				!branchType.objectType.empty()) {
+				seenObjectTypes.insert(branchType.objectType);
+			}
+			unified = std::move(*merged);
+			return true;
+		};
+
 		for (const auto &arm : node.arms) {
 			if (targetType.has_value()) {
 				for (const auto &pat : arm.patterns) {
@@ -1142,6 +1341,8 @@ class Evaluator {
 							pat->loc);
 						return std::nullopt;
 					}
+					if (!checkDuplicateLiteral(*pat))
+						return std::nullopt;
 				}
 			} else {
 				const auto &condExpr = *arm.patterns.front();
@@ -1156,40 +1357,49 @@ class Evaluator {
 						condExpr.loc);
 					return std::nullopt;
 				}
+				if (!checkDuplicateLiteral(condExpr))
+					return std::nullopt;
 			}
 
 			auto armType = staticCheckExpr(doc, objFrame, *arm.result);
 			if (!armType.has_value())
 				return std::nullopt;
-			if (!unified.has_value()) {
-				unified = std::move(*armType);
-			} else {
-				auto merged = unifyBranchTypes(*unified, *armType);
-				if (!merged.has_value()) {
-					addDiag("Type",
-						"select branch type mismatch (" +
-							unified->displayName() + " vs " +
-							armType->displayName() + ")",
-						arm.result->loc);
-					return std::nullopt;
-				}
-				unified = std::move(*merged);
+			if (!mergeSelectBranch(std::move(*armType), arm.result->loc))
+				return std::nullopt;
+		}
+
+		if (node.elseResult != nullptr) {
+			auto elseType = staticCheckExpr(doc, objFrame, *node.elseResult);
+			if (!elseType.has_value())
+				return std::nullopt;
+			if (!mergeSelectBranch(
+					std::move(*elseType), node.elseResult->loc)) {
+				return std::nullopt;
 			}
 		}
 
-		auto elseType = staticCheckExpr(doc, objFrame, *node.elseResult);
-		if (!elseType.has_value())
+		if (!unified.has_value())
 			return std::nullopt;
-		auto merged = unifyBranchTypes(*unified, *elseType);
-		if (!merged.has_value()) {
-			addDiag("Type",
-				"select branch type mismatch (" + unified->displayName() +
-					" vs " + elseType->displayName() + ")",
-				node.elseResult->loc);
-			return std::nullopt;
+
+		if (unified->kind == StaticType::Kind::Numeric) {
+			const SourceLocation &diagLoc = (node.elseResult != nullptr)
+				? node.elseResult->loc
+				: node.arms.back().result->loc;
+			if (rules_.rejectUnknownBranchType) {
+				addDiag("Type",
+					"select branches resolve to ambiguous Numeric type "
+					"(subtype cannot be statically determined)",
+					diagLoc);
+				return std::nullopt;
+			}
+			addWarning("Type",
+				"select branches resolve to ambiguous Numeric type; runtime "
+				"subtype check deferred",
+				diagLoc);
 		}
-		selectTypes_.insert_or_assign(&node, *merged);
-		return *merged;
+
+		selectTypes_.insert_or_assign(&node, *unified);
+		return *unified;
 	}
 
 	std::optional<NamespaceHandle> evalJvImport(
@@ -1870,8 +2080,12 @@ class Evaluator {
 			}
 			return val;
 		case StaticType::Kind::Float:
-			if (val.isInt())
-				return Value::makeFloat(static_cast<double>(val.asInt()));
+			if (val.isInt()) {
+				auto d = convertIntToFloat(val.asInt(), loc);
+				if (!d.has_value())
+					return std::nullopt;
+				return Value::makeFloat(*d);
+			}
 			if (!val.isFloat()) {
 				addDiag("Type",
 					"select branch evaluated to " +
@@ -1920,13 +2134,17 @@ class Evaluator {
 			return val;
 		case StaticType::Kind::Object:
 			if (!val.isObject() ||
-				val.asObject().type() != expected.objectType) {
+				(!expected.objectType.empty() &&
+					val.asObject().type() != expected.objectType)) {
 				const std::string actual = val.isObject()
 					? ("Object<" + val.asObject().type() + ">")
 					: std::string(toString(val.kind()));
+				const std::string expectedDesc = expected.objectType.empty()
+					? "Object"
+					: ("Object<" + expected.objectType + ">");
 				addDiag("Type",
-					"select branch evaluated to " + actual +
-						", expected Object<" + expected.objectType + ">",
+					"select branch evaluated to " + actual + ", expected " +
+						expectedDesc,
 					loc);
 				return std::nullopt;
 			}
@@ -1975,6 +2193,14 @@ class Evaluator {
 				}
 			}
 
+			if (node.elseResult == nullptr) {
+				addDiag("Evaluation / Arithmetic",
+					"select expression matched no 'when' arm and has no 'else' "
+					"arm",
+					loc);
+				return std::nullopt;
+			}
+
 			auto elseVal = evalExpr(
 				doc, objFrame, *node.elseResult, std::move(directDeclName));
 			if (!elseVal.has_value())
@@ -2005,13 +2231,19 @@ class Evaluator {
 			}
 		}
 
+		if (node.elseResult == nullptr) {
+			addDiag("Evaluation / Arithmetic",
+				"select expression matched no 'when' arm and has no 'else' arm",
+				loc);
+			return std::nullopt;
+		}
+
 		auto elseVal = evalExpr(
 			doc, objFrame, *node.elseResult, std::move(directDeclName));
 		if (!elseVal.has_value())
 			return std::nullopt;
 		return finalizeSelectValue(
 			std::move(*elseVal), expected, node.elseResult->loc);
-		(void)loc;
 	}
 
 	std::optional<Value> evalBinary(DocInstance &doc, ObjectFrame *objFrame,
@@ -2047,13 +2279,22 @@ class Evaluator {
 		const bool bothInt = lhs->isInt() && rhs->isInt();
 
 		if (node.op == BinaryOp::TrueDiv) {
-			const double a = lhs->asNumberAsFloat();
-			const double b = rhs->asNumberAsFloat();
-			if (b == 0.0) {
+			if ((rhs->isInt() && rhs->asInt() == 0) ||
+				(rhs->isFloat() && rhs->asFloat() == 0.0)) {
 				addDiag("Evaluation / Arithmetic", "division by zero", loc);
 				return std::nullopt;
 			}
-			const double res = a / b;
+			auto aOpt = lhs->isInt()
+				? convertIntToFloat(lhs->asInt(), node.lhs->loc)
+				: std::optional<double>(lhs->asFloat());
+			if (!aOpt.has_value())
+				return std::nullopt;
+			auto bOpt = rhs->isInt()
+				? convertIntToFloat(rhs->asInt(), node.rhs->loc)
+				: std::optional<double>(rhs->asFloat());
+			if (!bOpt.has_value())
+				return std::nullopt;
+			const double res = *aOpt / *bOpt;
 			if (!std::isfinite(res)) {
 				addDiag("Evaluation / Arithmetic", "non-finite float64 result",
 					loc);
@@ -2128,8 +2369,30 @@ class Evaluator {
 			}
 		}
 
-		const double a = lhs->asNumberAsFloat();
-		const double b = rhs->asNumberAsFloat();
+		if (node.op == BinaryOp::FloorDiv || node.op == BinaryOp::Mod) {
+			if ((rhs->isInt() && rhs->asInt() == 0) ||
+				(rhs->isFloat() && rhs->asFloat() == 0.0)) {
+				addDiag("Evaluation / Arithmetic",
+					node.op == BinaryOp::FloorDiv ? "floor division by zero"
+												  : "modulo by zero",
+					loc);
+				return std::nullopt;
+			}
+		}
+
+		auto aOpt = lhs->isInt()
+			? convertIntToFloat(lhs->asInt(), node.lhs->loc)
+			: std::optional<double>(lhs->asFloat());
+		if (!aOpt.has_value())
+			return std::nullopt;
+		auto bOpt = rhs->isInt()
+			? convertIntToFloat(rhs->asInt(), node.rhs->loc)
+			: std::optional<double>(rhs->asFloat());
+		if (!bOpt.has_value())
+			return std::nullopt;
+
+		const double a = *aOpt;
+		const double b = *bOpt;
 		double res = 0.0;
 		switch (node.op) {
 		case BinaryOp::Add:
@@ -2142,18 +2405,9 @@ class Evaluator {
 			res = a * b;
 			break;
 		case BinaryOp::FloorDiv:
-			if (b == 0.0) {
-				addDiag(
-					"Evaluation / Arithmetic", "floor division by zero", loc);
-				return std::nullopt;
-			}
 			res = std::floor(a / b);
 			break;
 		case BinaryOp::Mod:
-			if (b == 0.0) {
-				addDiag("Evaluation / Arithmetic", "modulo by zero", loc);
-				return std::nullopt;
-			}
 			res = a - std::floor(a / b) * b;
 			break;
 		case BinaryOp::TrueDiv:
@@ -2168,8 +2422,11 @@ class Evaluator {
 	}
 
 	const EvalOptions &options_;
+	const PolicyRules rules_;
 	std::vector<Diagnostic> &diags_;
 	bool &truncated_;
+	std::vector<Diagnostic> &warnings_;
+	bool &warningsTruncated_;
 	std::uint64_t nextObjectId_ = 1;
 	std::size_t allocatedStringBytes_ = 0;
 	std::vector<std::string> activeDecls_;
@@ -2220,30 +2477,46 @@ std::expected<Document, ErrorReport> evaluateStringImpl(std::string_view source,
 	std::string documentName, const EvalOptions &options) {
 	std::vector<Diagnostic> diags;
 	bool truncated = false;
-	Evaluator eval(options, diags, truncated);
+	std::vector<Diagnostic> warnings;
+	bool warningsTruncated = false;
+	Evaluator eval(options, diags, truncated, warnings, warningsTruncated);
 	auto doc = eval.evalRootString(source, documentName);
-	if (!doc || !diags.empty())
-		return std::unexpected(ErrorReport{std::move(diags), truncated});
+	if (!doc || !diags.empty()) {
+		return std::unexpected(ErrorReport{std::move(diags), truncated,
+			std::move(warnings), warningsTruncated});
+	}
 
-	return buildRootDocument(*doc, std::filesystem::path(documentName));
+	Document out = buildRootDocument(*doc, std::filesystem::path(documentName));
+	out.warnings = std::move(warnings);
+	out.warningsTruncated = warningsTruncated;
+	return out;
 }
 
 std::expected<Document, ErrorReport> evaluateFileImpl(
 	const std::filesystem::path &path, const EvalOptions &options) {
 	std::vector<Diagnostic> diags;
 	bool truncated = false;
-	Evaluator eval(options, diags, truncated);
-	if (!eval.validateObjectSchemas())
-		return std::unexpected(ErrorReport{std::move(diags), truncated});
+	std::vector<Diagnostic> warnings;
+	bool warningsTruncated = false;
+	Evaluator eval(options, diags, truncated, warnings, warningsTruncated);
+	if (!eval.validateObjectSchemas()) {
+		return std::unexpected(ErrorReport{std::move(diags), truncated,
+			std::move(warnings), warningsTruncated});
+	}
 	SourceLocation rootLoc{"<host>", 1, 1};
 	std::filesystem::path rootLogical = path.parent_path().lexically_normal();
 	if (rootLogical == ".")
 		rootLogical.clear();
 	auto doc = eval.loadAndEvalFile(path, rootLogical, rootLoc, true);
-	if (!doc || !diags.empty())
-		return std::unexpected(ErrorReport{std::move(diags), truncated});
+	if (!doc || !diags.empty()) {
+		return std::unexpected(ErrorReport{std::move(diags), truncated,
+			std::move(warnings), warningsTruncated});
+	}
 
-	return buildRootDocument(*doc, path);
+	Document out = buildRootDocument(*doc, path);
+	out.warnings = std::move(warnings);
+	out.warningsTruncated = warningsTruncated;
+	return out;
 }
 
 } // namespace jv::detail

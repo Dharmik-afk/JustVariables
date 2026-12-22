@@ -132,8 +132,30 @@ struct DocumentAst {
 	std::vector<DeclAst> declarations;
 };
 
+struct PolicyRules {
+	bool requireSelectElse = true;
+	bool rejectUnknownBranchType = true;
+	bool rejectDuplicateLiteralArms = true;
+	bool requireSameObjectBranchType = true;
+	bool rejectIntToFloatPrecisionLoss = true;
+};
+
+constexpr PolicyRules resolvePolicy(PolicyMode mode) noexcept {
+	if (mode == PolicyMode::Permissive) {
+		return PolicyRules{
+			.requireSelectElse = false,
+			.rejectUnknownBranchType = false,
+			.rejectDuplicateLiteralArms = false,
+			.requireSameObjectBranchType = false,
+			.rejectIntToFloatPrecisionLoss = false,
+		};
+	}
+	return PolicyRules{};
+}
+
 bool parseDocument(const std::vector<Token> &tokens, std::string_view docName,
-	const Limits &limits, DocumentAst &out, std::vector<Diagnostic> &diags,
-	bool &truncated);
+	const Limits &limits, PolicyMode policy, DocumentAst &out,
+	std::vector<Diagnostic> &diags, bool &truncated,
+	std::vector<Diagnostic> &warnings, bool &warningsTruncated);
 
 } // namespace jv::detail

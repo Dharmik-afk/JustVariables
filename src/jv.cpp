@@ -80,6 +80,10 @@ std::string Diagnostic::format() const {
 		os << location.document << ":" << location.line << ":"
 		   << location.column << ": ";
 	}
+	if (severity == DiagnosticSeverity::Warning)
+		os << "warning: ";
+	else if (severity == DiagnosticSeverity::Info)
+		os << "info: ";
 	os << "[" << category << "] " << message;
 	return os.str();
 }
@@ -506,6 +510,11 @@ Parser &Parser::allowFilesystemImports(bool allow) noexcept {
 
 Parser &Parser::limits(Limits limits) noexcept {
 	options_.limits = limits;
+	return *this;
+}
+
+Parser &Parser::withPolicy(PolicyMode policy) noexcept {
+	options_.policy = policy;
 	return *this;
 }
 

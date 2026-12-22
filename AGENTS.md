@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Operational guide for AI coding agents working in **JustVariables (`jv`)** — a dependency-free C++23 module library (`jv::jv`) implementing the JustVariables `v1.3.0` (Draft) configuration language.
+Operational guide for AI coding agents working in **JustVariables (`jv`)** — a dependency-free C++23 module library (`jv::jv`) implementing the JustVariables `v1.3.0` configuration language.
 
 **Authorities (single sources of truth):**
 - Language semantics, grammar, and error taxonomy: [SPEC.md](SPEC.md)
@@ -55,12 +55,12 @@ clang-format -i src/* tests/*
 | :--- | :--- | :--- | :--- |
 | `CMakeLists.txt` | `jv` (`jv::jv`), `jv_tests` | Build | Declares `CXX_MODULES`, `internal_modules`, `PRIVATE` sources, and `JV_BUILD_TESTS`. |
 | `src/jv.cppm`, `src/jv.cpp` | `export module jv;` | Public (`CXX_MODULES`) | Re-exports `:types`; implements `jv::Parser`, `jv::parseString`, `jv::parseFile`, and query helpers. |
-| `src/types.cppm` | `export module jv:types;` | Public (`CXX_MODULES`) | Public data model (`Value`, `Object`, `List`, `Document`, etc.), `EvalOptions`/`Limits`/`ObjectSchema`, and `Diagnostic`/`ErrorReport`. |
+| `src/types.cppm` | `export module jv:types;` | Public (`CXX_MODULES`) | Public data model (`Value`, `Object`, `List`, `Document`, etc.), `EvalOptions`/`PolicyMode`/`Limits`/`ObjectSchema`, and `Diagnostic`/`DiagnosticSeverity`/`ErrorReport`. |
 | `src/utf8.cppm`, `src/utf8.cpp` | `jv:utf8` | Internal (`jv::detail`) | Leading UTF-8 BOM stripping, Unicode scalar validation, bare CR / control char rejection, `CRLF -> LF` normalization. |
 | `src/lexer.cppm`, `src/lexer.cpp` | `jv:lexer` | Internal (`jv::detail`) | Tokenization, `precededByWs` whitespace tracking, raw/numeric literals (`isMinIntAbs`), single-pass quoted string & `interpMode_` scanning. |
 | `src/format.cppm`, `src/format.cpp` | `jv:format` | Internal (`jv::detail`) | `:format_spec` parsing, deterministic `float64` default formatting (`formatFloatDefault`), `:d/:i/:u/:f/:e/:g/:s` rules, string memory budgets. |
-| `src/parser.cppm`, `src/parser.cpp` | `jv:parser` | Internal (`jv::detail`) | Recursive-descent AST construction, newline vs. `ml-expression` separation, contextual keywords, postfix rules, structural limits. |
-| `src/eval.cppm`, `src/eval.cpp` | `jv:eval` | Internal (`jv::detail`) | `Evaluator`: host schema validation, two-phase static type-lattice checking & cycle detection, memoized short-circuit evaluation, eager `evalAllInDoc` sweep, `jv` import caching/sandboxing, checked numeric ops. |
+| `src/parser.cppm`, `src/parser.cpp` | `jv:parser` | Internal (`jv::detail`) | Recursive-descent AST construction, `PolicyRules` / `resolvePolicy`, newline vs. `ml-expression` separation, contextual keywords, postfix rules, structural limits. |
+| `src/eval.cppm`, `src/eval.cpp` | `jv:eval` | Internal (`jv::detail`) | `Evaluator`: host schema validation, two-phase static type-lattice checking & cycle detection, `PolicyRules` enforcement, memoized short-circuit evaluation, eager `evalAllInDoc` sweep, `jv` import caching/sandboxing, checked numeric ops. |
 | `tests/test_jv.cpp` | `jv_tests` | Tests | Standalone test suite importing `jv`. |
 | `README.md`, `SPEC.md`, `examples/` | Docs & Examples | Docs | Human overview, normative `v1.3.0` spec, and annotated `.jv`/C++23 usage examples ([examples/README.md](examples/README.md)). |
 
@@ -85,8 +85,9 @@ Use this map to locate the right code and spec sections before editing:
 - Keep all AST, lexer, UTF-8, formatter, and evaluator internals inside `jv::detail` partitions.
 
 ### Error Handling & Diagnostics
-- Return `std::expected<..., ErrorReport>` or `std::optional` and record structured `Diagnostic` entries (with document/location when available).
-- Honor `limits.maxDiagnostics` on every error path and set `truncated = true` when the cap is hit.
+- Return `std::expected<..., ErrorReport>` or `std::optional` and record structured `Diagnostic` entries (with `DiagnosticSeverity` and document/location when available).
+- Honor `limits.maxDiagnostics` independently for errors (`truncated = true`) and warnings (`warningsTruncated = true`) so warnings never suppress fatal errors or halt evaluation.
+- Keep `PolicyRules` strictly inside `jv::detail` (`src/parser.cppm`), exposing only `PolicyMode` (`Permissive` default / `Strict`) in `src/types.cppm`.
 - Use **only** these 9 diagnostic category strings (the 8 language categories in [SPEC.md](SPEC.md) Appendix B plus `Schema` for Layer-3 host schema validation):
   `Encoding / Lexical`, `Syntax`, `Declaration / Scope`, `Type`, `Evaluation / Arithmetic`, `Formatting`, `Composition (jv)`, `Limit`, `Schema`.
 
@@ -108,7 +109,7 @@ Use this map to locate the right code and spec sections before editing:
 | Postfix whitespace | The lexer tracks `precededByWs`; any whitespace before `.`, after `.`, or before `[` in reference chains (`a . b`, `a [0]`) must fail as a `Syntax` error. |
 | Single-pass interpolation | `interpMode_` must decode literal escapes directly so `\u007B` does not open interpolation, and inner `\"...\"` strings are never recursively interpolated. |
 | Exact `int64`/`float64` comparison | Never cast `int64` blindly to `double` for comparisons or `select(target)` matching; preserve exact mathematical ordering above $2^{53}$ via `compareIntFloat` and treat `-0.0 == 0` as `true`. |
-| Diagnostic caps | Any newly added error emission path must check `limits.maxDiagnostics` and set `truncated = true` when capped. |
+| Diagnostic caps | Any newly added error or warning emission path must check `limits.maxDiagnostics` independently (`truncated` for errors, `warningsTruncated` for warnings). |
 
 ## Testing & Verification Checklist
 
