@@ -721,8 +721,74 @@ class Lexer {
 		const char c = src_[pos_];
 		switch (c) {
 		case '=':
+			if (pos_ + 1 < src_.size() && src_[pos_ + 1] == '=') {
+				tok.kind = Token::Kind::EqualEqual;
+				tok.text = "==";
+				pos_ += 2;
+				col_ += 2;
+				return true;
+			}
+			if (pos_ + 1 < src_.size() && src_[pos_ + 1] == '>') {
+				tok.kind = Token::Kind::FatArrow;
+				tok.text = "=>";
+				pos_ += 2;
+				col_ += 2;
+				return true;
+			}
 			tok.kind = Token::Kind::Equal;
 			break;
+		case '!':
+			if (pos_ + 1 < src_.size() && src_[pos_ + 1] == '=') {
+				tok.kind = Token::Kind::BangEqual;
+				tok.text = "!=";
+				pos_ += 2;
+				col_ += 2;
+				return true;
+			}
+			tok.kind = Token::Kind::Bang;
+			break;
+		case '<':
+			if (pos_ + 1 < src_.size() && src_[pos_ + 1] == '=') {
+				tok.kind = Token::Kind::LessEqual;
+				tok.text = "<=";
+				pos_ += 2;
+				col_ += 2;
+				return true;
+			}
+			tok.kind = Token::Kind::Less;
+			break;
+		case '>':
+			if (pos_ + 1 < src_.size() && src_[pos_ + 1] == '=') {
+				tok.kind = Token::Kind::GreaterEqual;
+				tok.text = ">=";
+				pos_ += 2;
+				col_ += 2;
+				return true;
+			}
+			tok.kind = Token::Kind::Greater;
+			break;
+		case '&':
+			if (pos_ + 1 < src_.size() && src_[pos_ + 1] == '&') {
+				tok.kind = Token::Kind::AmpAmp;
+				tok.text = "&&";
+				pos_ += 2;
+				col_ += 2;
+				return true;
+			}
+			addDiag("Encoding / Lexical", "unexpected '&' (expected '&&')",
+				tok.line, tok.col);
+			return false;
+		case '|':
+			if (pos_ + 1 < src_.size() && src_[pos_ + 1] == '|') {
+				tok.kind = Token::Kind::PipePipe;
+				tok.text = "||";
+				pos_ += 2;
+				col_ += 2;
+				return true;
+			}
+			addDiag("Encoding / Lexical", "unexpected '|' (expected '||')",
+				tok.line, tok.col);
+			return false;
 		case '+':
 			tok.kind = Token::Kind::Plus;
 			break;

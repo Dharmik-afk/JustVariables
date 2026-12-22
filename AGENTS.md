@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Operational instructions for AI coding agents working in the **JustVariables (`jv`)** repository — a dependency-free C++23 module library (`jv::jv`) implementing the JustVariables `v1.2.0` Draft configuration language.
+Operational instructions for AI coding agents working in the **JustVariables (`jv`)** repository — a dependency-free C++23 module library (`jv::jv`) implementing the JustVariables `v1.3.0` Draft configuration language.
 
 - For the normative language specification (three-layer architecture, semantics, ABNF grammar, and error categories), see [SPEC.md](SPEC.md).
 - For library overview, CMake integration, and public C++ API summary, see [README.md](README.md).
@@ -39,13 +39,13 @@ C++23 modules live in `src/` and are registered explicitly in `CMakeLists.txt`. 
 | `src/jv.cppm`, `src/jv.cpp` | `export module jv;` (`CXX_MODULES`) | Re-exports `:types`; implements fluent `jv::Parser`, `jv::parseString`, `jv::parseFile`, and query helpers on `Document`, `Object`, `Value`, `ObjectSchema`, and `ErrorReport`. |
 | `src/types.cppm` | `export module jv:types;` (`CXX_MODULES`) | Public data model (`Value`, `Object`, `ObjectData`, `List`, `Field`, `Document`, `ImportedDocument`, `ObjectScope`), options (`EvalOptions`, `Limits`, `HostNamespace`, `ObjectSchema`, `FieldSpec`, `UnknownObjectPolicy`), and diagnostics (`SourceLocation`, `Diagnostic`, `ErrorReport`). |
 | `src/utf8.cppm`, `src/utf8.cpp` | `jv:utf8` (`internal_modules`, `jv::detail`) | Strips optional leading UTF-8 BOM, validates Unicode scalar values, rejects surrogates/overlong sequences/bare CR/forbidden control chars, and normalizes `CRLF` to `LF`. |
-| `src/lexer.cppm`, `src/lexer.cpp` | `jv:lexer` (`internal_modules`, `jv::detail`) | Tokenizes with `precededByWs` tracking, raw strings, numeric literals (`9223372036854775808` tracked via `isMinIntAbs`), and single-pass quoted string scanning (spawning a nested `Lexer` in `interpMode_` for `{expr:spec}` and `\"...\"` inner strings). |
+| `src/lexer.cppm`, `src/lexer.cpp` | `jv:lexer` (`internal_modules`, `jv::detail`) | Tokenizes with `precededByWs` tracking, comparison/logical/`=>` operators, raw strings, numeric literals (`9223372036854775808` tracked via `isMinIntAbs`), and single-pass quoted string scanning (spawning a nested `Lexer` in `interpMode_` for `{expr:spec}` and `\"...\"` inner strings). |
 | `src/format.cppm`, `src/format.cpp` | `jv:format` (`internal_modules`, `jv::detail`) | Parses `:format_spec`, implements deterministic `float64` formatting (`formatFloatDefault`) and `:d/:i/:u/:f/:e/:g/:s` rules, and enforces string memory budgets. |
-| `src/parser.cppm`, `src/parser.cpp` | `jv:parser` (`internal_modules`, `jv::detail`) | Recursive-descent AST builder (`DocumentAst`, `DeclAst`, `ExprAst`): newline statement/field separation, `ml-expression` rules inside `(...)`/`[...]`, identifier-rooted postfix `.`/`[]`, top-level-only `jv { ... }`, non-empty objects, direct `-9223372036854775808` -> `INT64_MIN`, and nesting/element limits. |
-| `src/eval.cppm`, `src/eval.cpp` | `jv:eval` (`internal_modules`, `jv::detail`) | `Evaluator`: host schema validation, `parseAndInitDoc`, demand-driven memoized evaluation with cycle detection, eager validation sweep (`evalAllInDoc`), `jv` import caching/sandboxing, checked integer/float arithmetic, and immutable `Document` export. |
+| `src/parser.cppm`, `src/parser.cpp` | `jv:parser` (`internal_modules`, `jv::detail`) | Recursive-descent AST builder (`DocumentAst`, `DeclAst`, `ExprAst` including `UnaryNotExprAst`, `BinaryCmpExprAst`, `BinaryLogicExprAst`, `SelectExprAst`): newline statement/field/`select`-arm separation, `ml-expression` rules inside `(...)`/`[...]`, non-associative comparisons, contextual `select`/`when`/`else`, identifier-rooted postfix `.`/`[]`, top-level-only `jv { ... }`, non-empty objects, direct `-9223372036854775808` -> `INT64_MIN`, and nesting/element/`maxSelectArms` limits. |
+| `src/eval.cppm`, `src/eval.cpp` | `jv:eval` (`internal_modules`, `jv::detail`) | `Evaluator`: host schema validation (rejecting `"jv"` and `"select"`), `parseAndInitDoc`, two-phase static type-lattice checking & cycle detection (`staticCheckDecl`/`staticCheckExpr`), demand-driven memoized short-circuit evaluation (`evalAllInDoc`), `jv` import caching/sandboxing, exact `compareIntFloat`, checked integer/float arithmetic, and immutable `Document` export. |
 | `tests/test_jv.cpp` | `jv_tests` | Self-contained test suite importing `jv` (uses `CHECK`, `parseOk`, `expectErr`/`EXPECT_ERR`, and `ScopedTempDir`; no external test framework). |
 | `README.md` | Docs | Project landing page, quick example, CMake integration, and public C++ API overview. |
-| `SPEC.md` | Docs | Normative JustVariables `v1.2.0` (Draft) language specification, ABNF grammar, and error categories. |
+| `SPEC.md` | Docs | Normative JustVariables `v1.3.0` (Draft) language specification, ABNF grammar, and error categories. |
 
 ## Code & Language Invariants
 
@@ -70,7 +70,8 @@ C++23 modules live in `src/` and are registered explicitly in `CMakeLists.txt`. 
 
 ### Specification Compliance ([SPEC.md](SPEC.md))
 - **Three-layer separation**: Keep language semantics, parser/host I/O/limits, and consuming-application schema validation cleanly separated (`SPEC.md` Section 3).
-- **Eager evaluation**: Preserve `evalAllInDoc` across all top-level declarations, fields, lists, and imported documents (even unreferenced ones).
+- **Two-phase checking & eager evaluation**: Preserve Phase 1 static checks across all branches/operands and `evalAllInDoc` across all top-level declarations, fields, lists, and imported documents (even unreferenced ones).
+- **Contextual keywords**: Keep `true` and `false` as the only globally reserved keywords; `select`, `when`, and `else` are contextual only (`select` rejected as `ObjectSchema`/object literal type).
 - **Cycle granularity**: Track cycles at **declaration level** for top-level declarations and **field level** for sibling fields inside an object; nested objects must never inherit parent object fields.
 - **Non-copyable namespaces**: Keep `jv` import aliases as compile-time `NamespaceHandle`s, never first-class `Value`s.
 - **Strict typing**: Do not introduce implicit type coercion outside string interpolation.

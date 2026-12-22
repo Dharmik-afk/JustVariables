@@ -1,0 +1,33 @@
+# Multi-document composition with host namespaces and dynamic select imports
+
+project_name    = "ExampleService"
+project_version = 1.3
+
+# Host-registered read-only namespace (registered by the host application)
+env = jv {
+  host = "deploy"
+}
+
+# Static relative import
+net = jv {
+  source = "config/network.jv"
+}
+
+# Dynamic import selected by host profile
+profile_cfg = jv {
+  source = select(env.profile) {
+    when "prod", "production" => "config/prod.jv"
+    else => "config/dev.jv"
+  }
+}
+
+build_label = "{project_name}-v{project_version:.1f}-w{profile_cfg.workers:02d}"
+
+service = http_server {
+  name      = project_name
+  label     = build_label
+  bind_addr = "{net.host}:{net.port}"
+  tls       = profile_cfg.enable_tls
+  workers   = profile_cfg.workers
+  log_level = profile_cfg.log_level
+}

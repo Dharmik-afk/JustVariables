@@ -13,6 +13,59 @@ namespace {
 
 enum class EvalState { Unvisited, Evaluating, Done };
 
+enum class StaticState { Unvisited, Checking, Done };
+
+struct StaticType {
+	enum class Kind {
+		Unknown,
+		Int,
+		Float,
+		Numeric,
+		String,
+		Bool,
+		List,
+		Object
+	};
+
+	Kind kind = Kind::Unknown;
+	std::string objectType;
+	std::shared_ptr<const std::unordered_map<std::string, StaticType>> fields;
+
+	bool isNumber() const noexcept {
+		return kind == Kind::Int || kind == Kind::Float ||
+			kind == Kind::Numeric;
+	}
+	bool isKnownNonNumber() const noexcept {
+		return kind != Kind::Unknown && !isNumber();
+	}
+	bool isScalarOrUnknown() const noexcept {
+		return kind == Kind::Unknown || isNumber() || kind == Kind::String ||
+			kind == Kind::Bool;
+	}
+	std::string displayName() const {
+		switch (kind) {
+		case Kind::Unknown:
+			return "Unknown";
+		case Kind::Int:
+			return "int64";
+		case Kind::Float:
+			return "float64";
+		case Kind::Numeric:
+			return "Number";
+		case Kind::String:
+			return "String";
+		case Kind::Bool:
+			return "Boolean";
+		case Kind::List:
+			return "List";
+		case Kind::Object:
+			return objectType.empty() ? "Object"
+									  : ("Object<" + objectType + ">");
+		}
+		return "Unknown";
+	}
+};
+
 struct DocInstance;
 
 struct NamespaceHandle {
@@ -30,6 +83,8 @@ struct Binding {
 struct DeclSlot {
 	EvalState state = EvalState::Unvisited;
 	std::optional<Binding> result;
+	StaticState staticState = StaticState::Unvisited;
+	std::optional<StaticType> staticType;
 };
 
 struct DocInstance {
@@ -50,6 +105,8 @@ struct ObjectFrame {
 		const FieldDeclAst *ast = nullptr;
 		EvalState state = EvalState::Unvisited;
 		std::optional<Value> value;
+		StaticState staticState = StaticState::Unvisited;
+		std::optional<StaticType> staticType;
 	};
 	std::unordered_map<std::string, std::size_t> fieldIdx;
 	std::vector<FieldSlot> slots;
@@ -77,7 +134,157 @@ bool isValidMemberIdent(std::string_view s, std::size_t maxLen) noexcept {
 }
 
 bool isValidObjectTypeIdent(std::string_view s, std::size_t maxLen) noexcept {
-	return isValidMemberIdent(s, maxLen) && s != "jv";
+	return isValidMemberIdent(s, maxLen) && s != "jv" && s != "select";
+}
+
+std::strong_ordering compareIntFloat(std::int64_t a, double b) noexcept {
+	constexpr double kMinInt64AsDouble = -9223372036854775808.0; // -2^63
+	constexpr double kPow2_63 = 9223372036854775808.0;			 // +2^63
+	if (b < kMinInt64AsDouble)
+		return std::strong_ordering::greater;
+	if (b >= kPow2_63)
+		return std::strong_ordering::less;
+
+	const double tr = std::trunc(b);
+	const auto bi = static_cast<std::int64_t>(tr);
+	if (a < bi)
+		return std::strong_ordering::less;
+	if (a > bi)
+		return std::strong_ordering::greater;
+
+	const double rem = b - tr;
+	if (rem > 0.0)
+		return std::strong_ordering::less;
+	if (rem < 0.0)
+		return std::strong_ordering::greater;
+	return std::strong_ordering::equal;
+}
+
+StaticType staticTypeFromValue(const Value &v) {
+	StaticType st;
+	switch (v.kind()) {
+	case Value::Kind::Int:
+		st.kind = StaticType::Kind::Int;
+		return st;
+	case Value::Kind::Float:
+		st.kind = StaticType::Kind::Float;
+		return st;
+	case Value::Kind::String:
+		st.kind = StaticType::Kind::String;
+		return st;
+	case Value::Kind::Bool:
+		st.kind = StaticType::Kind::Bool;
+		return st;
+	case Value::Kind::List:
+		st.kind = StaticType::Kind::List;
+		return st;
+	case Value::Kind::Object: {
+		st.kind = StaticType::Kind::Object;
+		st.objectType = v.asObject().type();
+		auto fmap =
+			std::make_shared<std::unordered_map<std::string, StaticType>>();
+		for (const auto &f : v.asObject().fields()) {
+			fmap->emplace(f.name, staticTypeFromValue(f.value));
+		}
+		st.fields = std::move(fmap);
+		return st;
+	}
+	}
+	return st;
+}
+
+std::shared_ptr<const std::unordered_map<std::string, StaticType>>
+intersectObjectFields(
+	const std::shared_ptr<const std::unordered_map<std::string, StaticType>> &a,
+	const std::shared_ptr<const std::unordered_map<std::string, StaticType>>
+		&b);
+
+StaticType unifyObjectFieldType(const StaticType &a, const StaticType &b) {
+	if (a.kind == StaticType::Kind::Unknown ||
+		b.kind == StaticType::Kind::Unknown) {
+		return StaticType{StaticType::Kind::Unknown};
+	}
+	if (a.isNumber() && b.isNumber()) {
+		if (a.kind == b.kind)
+			return a;
+		return StaticType{StaticType::Kind::Numeric};
+	}
+	if (a.kind != b.kind)
+		return StaticType{StaticType::Kind::Unknown};
+	if (a.kind == StaticType::Kind::Object) {
+		if (a.objectType != b.objectType)
+			return StaticType{StaticType::Kind::Unknown};
+		StaticType out;
+		out.kind = StaticType::Kind::Object;
+		out.objectType = a.objectType;
+		out.fields = intersectObjectFields(a.fields, b.fields);
+		return out;
+	}
+	return a;
+}
+
+std::shared_ptr<const std::unordered_map<std::string, StaticType>>
+intersectObjectFields(
+	const std::shared_ptr<const std::unordered_map<std::string, StaticType>> &a,
+	const std::shared_ptr<const std::unordered_map<std::string, StaticType>>
+		&b) {
+	if (!a || !b)
+		return nullptr;
+	auto out = std::make_shared<std::unordered_map<std::string, StaticType>>();
+	for (const auto &[name, typeA] : *a) {
+		auto it = b->find(name);
+		if (it != b->end())
+			out->emplace(name, unifyObjectFieldType(typeA, it->second));
+	}
+	return out;
+}
+
+std::optional<StaticType> unifyBranchTypes(
+	const StaticType &a, const StaticType &b) {
+	if (a.kind == StaticType::Kind::Unknown) {
+		if (b.kind == StaticType::Kind::Object)
+			return StaticType{StaticType::Kind::Object, b.objectType, nullptr};
+		return b;
+	}
+	if (b.kind == StaticType::Kind::Unknown) {
+		if (a.kind == StaticType::Kind::Object)
+			return StaticType{StaticType::Kind::Object, a.objectType, nullptr};
+		return a;
+	}
+	if (a.isNumber() && b.isNumber()) {
+		if (a.kind == StaticType::Kind::Int && b.kind == StaticType::Kind::Int)
+			return StaticType{StaticType::Kind::Int};
+		if (a.kind == StaticType::Kind::Float ||
+			b.kind == StaticType::Kind::Float) {
+			return StaticType{StaticType::Kind::Float};
+		}
+		return StaticType{StaticType::Kind::Numeric};
+	}
+	if (a.kind != b.kind)
+		return std::nullopt;
+	if (a.kind == StaticType::Kind::Object) {
+		if (a.objectType != b.objectType)
+			return std::nullopt;
+		StaticType out;
+		out.kind = StaticType::Kind::Object;
+		out.objectType = a.objectType;
+		out.fields = intersectObjectFields(a.fields, b.fields);
+		return out;
+	}
+	return a;
+}
+
+bool areComparableForEquality(
+	const StaticType &a, const StaticType &b) noexcept {
+	if (!a.isScalarOrUnknown() || !b.isScalarOrUnknown())
+		return false;
+	if (a.kind == StaticType::Kind::Unknown ||
+		b.kind == StaticType::Kind::Unknown) {
+		return true;
+	}
+	if (a.isNumber() && b.isNumber())
+		return true;
+	return a.kind == b.kind;
 }
 
 std::optional<std::int64_t> checkedAddInt64(
@@ -372,9 +579,16 @@ class Evaluator {
 			return std::nullopt;
 		}
 
-		if (activeDecls_.size() >= options_.limits.maxDependencyDepth) {
+		if (activeStaticDecls_.size() + activeDecls_.size() >=
+			options_.limits.maxDependencyDepth) {
 			addDiag("Limit", "reference dependency chain length exceeds limit",
 				decl.nameLoc);
+			return std::nullopt;
+		}
+
+		if (!staticCheckDecl(doc, idx).has_value()) {
+			slot.state = EvalState::Done;
+			slot.result = std::nullopt;
 			return std::nullopt;
 		}
 
@@ -412,6 +626,570 @@ class Evaluator {
 		slot.state = EvalState::Done;
 		slot.result = std::nullopt;
 		return std::nullopt;
+	}
+
+	std::optional<StaticType> staticCheckDecl(
+		DocInstance &doc, std::size_t idx) {
+		DeclSlot &slot = doc.slots[idx];
+		const DeclAst &decl = doc.ast.declarations[idx];
+
+		if (slot.staticState == StaticState::Done)
+			return slot.staticType;
+
+		if (slot.staticState == StaticState::Checking) {
+			addDiag("Declaration / Scope",
+				"circular dependency involving '" + decl.name + "'",
+				decl.nameLoc);
+			return std::nullopt;
+		}
+
+		if (activeStaticDecls_.size() + activeDecls_.size() >=
+			options_.limits.maxDependencyDepth) {
+			addDiag("Limit", "reference dependency chain length exceeds limit",
+				decl.nameLoc);
+			return std::nullopt;
+		}
+
+		slot.staticState = StaticState::Checking;
+		activeStaticDecls_.push_back(decl.name);
+
+		std::optional<StaticType> out =
+			staticCheckExpr(doc, nullptr, *decl.value);
+		if (out.has_value() && decl.isJvImport &&
+			out->kind != StaticType::Kind::String &&
+			out->kind != StaticType::Kind::Unknown) {
+			addDiag("Type",
+				std::string("jv '") + (decl.isJvSource ? "source" : "host") +
+					"' expression must evaluate to String, got " +
+					out->displayName(),
+				decl.value->loc);
+			out.reset();
+		}
+
+		activeStaticDecls_.pop_back();
+		slot.staticState = StaticState::Done;
+		slot.staticType = out;
+		return out;
+	}
+
+	std::optional<StaticType> staticCheckObjectField(
+		DocInstance &doc, ObjectFrame &frame, std::size_t idx) {
+		auto &slot = frame.slots[idx];
+		if (slot.staticState == StaticState::Done)
+			return slot.staticType;
+		if (slot.staticState == StaticState::Checking) {
+			addDiag("Declaration / Scope",
+				"circular dependency involving object field '" +
+					slot.ast->name + "'",
+				slot.ast->nameLoc);
+			return std::nullopt;
+		}
+		if (activeStaticDecls_.size() + activeDecls_.size() >=
+			options_.limits.maxDependencyDepth) {
+			addDiag("Limit", "reference dependency chain length exceeds limit",
+				slot.ast->nameLoc);
+			return std::nullopt;
+		}
+
+		slot.staticState = StaticState::Checking;
+		std::string prevField = std::move(frame.activeField);
+		frame.activeField = slot.ast->name;
+		activeStaticDecls_.push_back(slot.ast->name);
+
+		auto t = staticCheckExpr(doc, &frame, *slot.ast->value);
+
+		activeStaticDecls_.pop_back();
+		frame.activeField = std::move(prevField);
+		slot.staticState = StaticState::Done;
+		slot.staticType = t;
+		return t;
+	}
+
+	std::optional<StaticType> staticCheckExpr(
+		DocInstance &doc, ObjectFrame *objFrame, const ExprAst &expr) {
+		return std::visit(
+			[&](const auto &node) -> std::optional<StaticType> {
+				using T = std::decay_t<decltype(node)>;
+				if constexpr (std::is_same_v<T, IntExprAst>) {
+					return StaticType{StaticType::Kind::Int};
+				} else if constexpr (std::is_same_v<T, FloatExprAst>) {
+					return StaticType{StaticType::Kind::Float};
+				} else if constexpr (std::is_same_v<T, BoolExprAst>) {
+					return StaticType{StaticType::Kind::Bool};
+				} else if constexpr (std::is_same_v<T, StrLitExprAst>) {
+					return StaticType{StaticType::Kind::String};
+				} else if constexpr (std::is_same_v<T, InterpStrExprAst>) {
+					return staticCheckInterpString(doc, objFrame, node);
+				} else if constexpr (std::is_same_v<T, VarRefExprAst>) {
+					return staticCheckVarRef(doc, objFrame, node, expr.loc);
+				} else if constexpr (std::is_same_v<T, ListExprAst>) {
+					for (const auto &elem : node.elements) {
+						if (!staticCheckExpr(doc, objFrame, *elem).has_value())
+							return std::nullopt;
+					}
+					return StaticType{StaticType::Kind::List};
+				} else if constexpr (std::is_same_v<T, ObjectExprAst>) {
+					return staticCheckObjectExpr(doc, node);
+				} else if constexpr (std::is_same_v<T, UnaryExprAst>) {
+					auto t = staticCheckExpr(doc, objFrame, *node.rhs);
+					if (!t.has_value())
+						return std::nullopt;
+					if (t->isKnownNonNumber()) {
+						addDiag("Type",
+							std::string("unary '") + node.op +
+								"' requires Number, got " + t->displayName(),
+							expr.loc);
+						return std::nullopt;
+					}
+					if (t->kind == StaticType::Kind::Unknown)
+						return StaticType{StaticType::Kind::Numeric};
+					return t;
+				} else if constexpr (std::is_same_v<T, UnaryNotExprAst>) {
+					auto t = staticCheckExpr(doc, objFrame, *node.rhs);
+					if (!t.has_value())
+						return std::nullopt;
+					if (t->kind != StaticType::Kind::Bool &&
+						t->kind != StaticType::Kind::Unknown) {
+						addDiag("Type",
+							"unary '!' requires Boolean, got " +
+								t->displayName(),
+							expr.loc);
+						return std::nullopt;
+					}
+					return StaticType{StaticType::Kind::Bool};
+				} else if constexpr (std::is_same_v<T, BinaryExprAst>) {
+					return staticCheckBinary(doc, objFrame, node, expr.loc);
+				} else if constexpr (std::is_same_v<T, BinaryCmpExprAst>) {
+					return staticCheckBinaryCmp(doc, objFrame, node, expr.loc);
+				} else if constexpr (std::is_same_v<T, BinaryLogicExprAst>) {
+					return staticCheckBinaryLogic(
+						doc, objFrame, node, expr.loc);
+				} else if constexpr (std::is_same_v<T, SelectExprAst>) {
+					return staticCheckSelect(doc, objFrame, node);
+				}
+			},
+			expr.data);
+	}
+
+	std::optional<StaticType> staticCheckInterpString(
+		DocInstance &doc, ObjectFrame *objFrame, const InterpStrExprAst &node) {
+		for (const auto &piece : node.pieces) {
+			if (!piece.isInterp)
+				continue;
+			auto t = staticCheckExpr(doc, objFrame, *piece.expr);
+			if (!t.has_value())
+				return std::nullopt;
+			if (!piece.spec.has_value()) {
+				if (t->kind == StaticType::Kind::List ||
+					t->kind == StaticType::Kind::Object) {
+					addDiag("Formatting",
+						"cannot interpolate " + t->displayName() + " value",
+						piece.loc);
+					return std::nullopt;
+				}
+				continue;
+			}
+			const char fmt = piece.spec->type;
+			if (fmt == 'd' || fmt == 'i' || fmt == 'u') {
+				if (t->kind != StaticType::Kind::Int &&
+					t->kind != StaticType::Kind::Numeric &&
+					t->kind != StaticType::Kind::Unknown) {
+					addDiag("Formatting",
+						std::string("format specifier '") + fmt +
+							"' requires int64, got " + t->displayName(),
+						piece.loc);
+					return std::nullopt;
+				}
+			} else if (fmt == 'f' || fmt == 'e' || fmt == 'g') {
+				if (t->isKnownNonNumber()) {
+					addDiag("Formatting",
+						"numeric float specifier requires Number, got " +
+							t->displayName(),
+						piece.loc);
+					return std::nullopt;
+				}
+			} else if (fmt == 's') {
+				if (t->kind != StaticType::Kind::String &&
+					t->kind != StaticType::Kind::Unknown) {
+					addDiag("Formatting",
+						"format specifier 's' requires String, got " +
+							t->displayName(),
+						piece.loc);
+					return std::nullopt;
+				}
+			}
+		}
+		return StaticType{StaticType::Kind::String};
+	}
+
+	std::optional<StaticType> staticCheckObjectExpr(
+		DocInstance &doc, const ObjectExprAst &objAst) {
+		ObjectFrame frame;
+		frame.slots.resize(objAst.fields.size());
+		for (std::size_t i = 0; i < objAst.fields.size(); ++i) {
+			frame.fieldIdx.emplace(objAst.fields[i].name, i);
+			frame.slots[i].ast = &objAst.fields[i];
+		}
+
+		auto fmap =
+			std::make_shared<std::unordered_map<std::string, StaticType>>();
+		for (std::size_t i = 0; i < frame.slots.size(); ++i) {
+			auto t = staticCheckObjectField(doc, frame, i);
+			if (!t.has_value())
+				return std::nullopt;
+			fmap->emplace(objAst.fields[i].name, std::move(*t));
+		}
+
+		StaticType out;
+		out.kind = StaticType::Kind::Object;
+		out.objectType = objAst.typeName;
+		out.fields = std::move(fmap);
+		return out;
+	}
+
+	std::optional<StaticType> staticCheckVarRef(DocInstance &doc,
+		ObjectFrame *objFrame, const VarRefExprAst &ref,
+		const SourceLocation &loc) {
+		bool isNamespace = false;
+		NamespaceHandle ns;
+		std::optional<StaticType> currentType;
+
+		if (objFrame != nullptr && ref.root != objFrame->activeField) {
+			auto fIt = objFrame->fieldIdx.find(ref.root);
+			if (fIt != objFrame->fieldIdx.end()) {
+				currentType =
+					staticCheckObjectField(doc, *objFrame, fIt->second);
+				if (!currentType.has_value())
+					return std::nullopt;
+			}
+		}
+
+		if (!currentType.has_value()) {
+			auto topIt = doc.nameToIdx.find(ref.root);
+			if (topIt == doc.nameToIdx.end()) {
+				addDiag("Declaration / Scope",
+					"undefined identifier '" + ref.root + "'", loc);
+				return std::nullopt;
+			}
+			const std::size_t declIdx = topIt->second;
+			const DeclAst &targetDecl = doc.ast.declarations[declIdx];
+			auto declType = staticCheckDecl(doc, declIdx);
+			if (!declType.has_value())
+				return std::nullopt;
+			if (targetDecl.isJvImport) {
+				auto binding = evalDecl(doc, declIdx);
+				if (!binding.has_value())
+					return std::nullopt;
+				isNamespace = binding->isNamespace;
+				ns = binding->ns;
+			} else {
+				currentType = std::move(*declType);
+			}
+		}
+
+		for (const auto &step : ref.steps) {
+			if (isNamespace) {
+				if (!step.isField) {
+					addDiag("Type",
+						"cannot apply list index '[]' to jv namespace",
+						step.loc);
+					return std::nullopt;
+				}
+				if (ns.isHost) {
+					auto mIt = ns.host->members.find(step.fieldName);
+					if (mIt == ns.host->members.end()) {
+						addDiag("Composition (jv)",
+							"undefined member '" + step.fieldName +
+								"' in host namespace",
+							step.loc);
+						return std::nullopt;
+					}
+					isNamespace = false;
+					currentType = staticTypeFromValue(mIt->second);
+				} else {
+					auto dIt = ns.doc->nameToIdx.find(step.fieldName);
+					if (dIt == ns.doc->nameToIdx.end()) {
+						addDiag("Declaration / Scope",
+							"undefined member '" + step.fieldName +
+								"' in imported document '" +
+								ns.doc->displayName + "'",
+							step.loc);
+						return std::nullopt;
+					}
+					const auto &impBinding = ns.doc->slots[dIt->second].result;
+					if (!impBinding.has_value()) {
+						addDiag("Declaration / Scope",
+							"cannot access failed declaration '" +
+								step.fieldName + "'",
+							step.loc);
+						return std::nullopt;
+					}
+					if (impBinding->isNamespace) {
+						ns = impBinding->ns;
+					} else {
+						isNamespace = false;
+						currentType = staticTypeFromValue(impBinding->value);
+					}
+				}
+				continue;
+			}
+
+			if (step.isField) {
+				if (currentType->kind != StaticType::Kind::Object &&
+					currentType->kind != StaticType::Kind::Unknown) {
+					addDiag("Type",
+						"cannot access field '" + step.fieldName + "' on " +
+							currentType->displayName(),
+						step.loc);
+					return std::nullopt;
+				}
+				if (currentType->kind == StaticType::Kind::Object &&
+					currentType->fields != nullptr) {
+					auto fIt = currentType->fields->find(step.fieldName);
+					if (fIt != currentType->fields->end()) {
+						currentType = fIt->second;
+					} else {
+						currentType = StaticType{StaticType::Kind::Unknown};
+					}
+				} else {
+					currentType = StaticType{StaticType::Kind::Unknown};
+				}
+			} else {
+				if (currentType->kind != StaticType::Kind::List &&
+					currentType->kind != StaticType::Kind::Unknown) {
+					addDiag("Type",
+						"cannot index " + currentType->displayName() + " value",
+						step.loc);
+					return std::nullopt;
+				}
+				auto idxType = staticCheckExpr(doc, objFrame, *step.indexExpr);
+				if (!idxType.has_value())
+					return std::nullopt;
+				if (idxType->kind != StaticType::Kind::Int &&
+					idxType->kind != StaticType::Kind::Numeric &&
+					idxType->kind != StaticType::Kind::Unknown) {
+					addDiag("Type",
+						"list index must be int64, got " +
+							idxType->displayName(),
+						step.indexExpr->loc);
+					return std::nullopt;
+				}
+				currentType = StaticType{StaticType::Kind::Unknown};
+			}
+		}
+
+		if (isNamespace) {
+			addDiag("Composition (jv)",
+				"jv namespace '" + ref.root +
+					"' cannot be used as a first-class value",
+				loc);
+			return std::nullopt;
+		}
+		return currentType;
+	}
+
+	std::optional<StaticType> staticCheckBinary(DocInstance &doc,
+		ObjectFrame *objFrame, const BinaryExprAst &node,
+		const SourceLocation &loc) {
+		auto lhs = staticCheckExpr(doc, objFrame, *node.lhs);
+		if (!lhs.has_value())
+			return std::nullopt;
+		auto rhs = staticCheckExpr(doc, objFrame, *node.rhs);
+		if (!rhs.has_value())
+			return std::nullopt;
+
+		if (node.op == BinaryOp::Add) {
+			if ((lhs->kind == StaticType::Kind::String &&
+					(rhs->kind == StaticType::Kind::String ||
+						rhs->kind == StaticType::Kind::Unknown)) ||
+				(rhs->kind == StaticType::Kind::String &&
+					lhs->kind == StaticType::Kind::Unknown)) {
+				return StaticType{StaticType::Kind::String};
+			}
+		}
+
+		if (lhs->isKnownNonNumber() || rhs->isKnownNonNumber()) {
+			addDiag("Type",
+				"invalid operand types (" + lhs->displayName() + " and " +
+					rhs->displayName() + ") for operator",
+				loc);
+			return std::nullopt;
+		}
+
+		if (node.op == BinaryOp::TrueDiv)
+			return StaticType{StaticType::Kind::Float};
+
+		if (node.op == BinaryOp::Add &&
+			lhs->kind == StaticType::Kind::Unknown &&
+			rhs->kind == StaticType::Kind::Unknown) {
+			return StaticType{StaticType::Kind::Unknown};
+		}
+
+		if (lhs->kind == StaticType::Kind::Float ||
+			rhs->kind == StaticType::Kind::Float) {
+			return StaticType{StaticType::Kind::Float};
+		}
+		if (lhs->kind == StaticType::Kind::Int &&
+			rhs->kind == StaticType::Kind::Int) {
+			return StaticType{StaticType::Kind::Int};
+		}
+		return StaticType{StaticType::Kind::Numeric};
+	}
+
+	std::optional<StaticType> staticCheckBinaryCmp(DocInstance &doc,
+		ObjectFrame *objFrame, const BinaryCmpExprAst &node,
+		const SourceLocation &loc) {
+		auto lhs = staticCheckExpr(doc, objFrame, *node.lhs);
+		if (!lhs.has_value())
+			return std::nullopt;
+		auto rhs = staticCheckExpr(doc, objFrame, *node.rhs);
+		if (!rhs.has_value())
+			return std::nullopt;
+
+		if (node.op == CmpOp::Eq || node.op == CmpOp::Ne) {
+			if (!lhs->isScalarOrUnknown() || !rhs->isScalarOrUnknown()) {
+				addDiag("Type",
+					"equality comparison requires Number, String, or Boolean, "
+					"got " +
+						lhs->displayName() + " and " + rhs->displayName(),
+					loc);
+				return std::nullopt;
+			}
+			if (!areComparableForEquality(*lhs, *rhs)) {
+				addDiag("Type",
+					"cannot compare " + lhs->displayName() + " and " +
+						rhs->displayName(),
+					loc);
+				return std::nullopt;
+			}
+			return StaticType{StaticType::Kind::Bool};
+		}
+
+		if (lhs->isKnownNonNumber() || rhs->isKnownNonNumber()) {
+			addDiag("Type",
+				"ordering comparison requires Number operands, got " +
+					lhs->displayName() + " and " + rhs->displayName(),
+				loc);
+			return std::nullopt;
+		}
+		return StaticType{StaticType::Kind::Bool};
+	}
+
+	std::optional<StaticType> staticCheckBinaryLogic(DocInstance &doc,
+		ObjectFrame *objFrame, const BinaryLogicExprAst &node,
+		const SourceLocation &loc) {
+		auto lhs = staticCheckExpr(doc, objFrame, *node.lhs);
+		if (!lhs.has_value())
+			return std::nullopt;
+		if (lhs->kind != StaticType::Kind::Bool &&
+			lhs->kind != StaticType::Kind::Unknown) {
+			addDiag("Type",
+				"logical operator requires Boolean operands, got " +
+					lhs->displayName(),
+				loc);
+			return std::nullopt;
+		}
+		auto rhs = staticCheckExpr(doc, objFrame, *node.rhs);
+		if (!rhs.has_value())
+			return std::nullopt;
+		if (rhs->kind != StaticType::Kind::Bool &&
+			rhs->kind != StaticType::Kind::Unknown) {
+			addDiag("Type",
+				"logical operator requires Boolean operands, got " +
+					rhs->displayName(),
+				loc);
+			return std::nullopt;
+		}
+		return StaticType{StaticType::Kind::Bool};
+	}
+
+	std::optional<StaticType> staticCheckSelect(
+		DocInstance &doc, ObjectFrame *objFrame, const SelectExprAst &node) {
+		std::optional<StaticType> targetType;
+		if (node.target != nullptr) {
+			targetType = staticCheckExpr(doc, objFrame, *node.target);
+			if (!targetType.has_value())
+				return std::nullopt;
+			if (!targetType->isScalarOrUnknown()) {
+				addDiag("Type",
+					"'select' target must be Number, String, or Boolean, got " +
+						targetType->displayName(),
+					node.target->loc);
+				return std::nullopt;
+			}
+		}
+
+		std::optional<StaticType> unified;
+		for (const auto &arm : node.arms) {
+			if (targetType.has_value()) {
+				for (const auto &pat : arm.patterns) {
+					auto patType = staticCheckExpr(doc, objFrame, *pat);
+					if (!patType.has_value())
+						return std::nullopt;
+					if (!patType->isScalarOrUnknown()) {
+						addDiag("Type",
+							"'when' pattern must be Number, String, or "
+							"Boolean, got " +
+								patType->displayName(),
+							pat->loc);
+						return std::nullopt;
+					}
+					if (!areComparableForEquality(*targetType, *patType)) {
+						addDiag("Type",
+							"switch pattern type " + patType->displayName() +
+								" does not match target type " +
+								targetType->displayName(),
+							pat->loc);
+						return std::nullopt;
+					}
+				}
+			} else {
+				const auto &condExpr = *arm.patterns.front();
+				auto condType = staticCheckExpr(doc, objFrame, condExpr);
+				if (!condType.has_value())
+					return std::nullopt;
+				if (condType->kind != StaticType::Kind::Bool &&
+					condType->kind != StaticType::Kind::Unknown) {
+					addDiag("Type",
+						"'when' condition must evaluate to Boolean, got " +
+							condType->displayName(),
+						condExpr.loc);
+					return std::nullopt;
+				}
+			}
+
+			auto armType = staticCheckExpr(doc, objFrame, *arm.result);
+			if (!armType.has_value())
+				return std::nullopt;
+			if (!unified.has_value()) {
+				unified = std::move(*armType);
+			} else {
+				auto merged = unifyBranchTypes(*unified, *armType);
+				if (!merged.has_value()) {
+					addDiag("Type",
+						"select branch type mismatch (" +
+							unified->displayName() + " vs " +
+							armType->displayName() + ")",
+						arm.result->loc);
+					return std::nullopt;
+				}
+				unified = std::move(*merged);
+			}
+		}
+
+		auto elseType = staticCheckExpr(doc, objFrame, *node.elseResult);
+		if (!elseType.has_value())
+			return std::nullopt;
+		auto merged = unifyBranchTypes(*unified, *elseType);
+		if (!merged.has_value()) {
+			addDiag("Type",
+				"select branch type mismatch (" + unified->displayName() +
+					" vs " + elseType->displayName() + ")",
+				node.elseResult->loc);
+			return std::nullopt;
+		}
+		selectTypes_.insert_or_assign(&node, *merged);
+		return *merged;
 	}
 
 	std::optional<NamespaceHandle> evalJvImport(
@@ -600,8 +1378,17 @@ class Evaluator {
 					return evalObjectExpr(doc, node, std::move(directDeclName));
 				} else if constexpr (std::is_same_v<T, UnaryExprAst>) {
 					return evalUnary(doc, objFrame, node, expr.loc);
+				} else if constexpr (std::is_same_v<T, UnaryNotExprAst>) {
+					return evalUnaryNot(doc, objFrame, node, expr.loc);
 				} else if constexpr (std::is_same_v<T, BinaryExprAst>) {
 					return evalBinary(doc, objFrame, node, expr.loc);
+				} else if constexpr (std::is_same_v<T, BinaryCmpExprAst>) {
+					return evalBinaryCmp(doc, objFrame, node, expr.loc);
+				} else if constexpr (std::is_same_v<T, BinaryLogicExprAst>) {
+					return evalBinaryLogic(doc, objFrame, node, expr.loc);
+				} else if constexpr (std::is_same_v<T, SelectExprAst>) {
+					return evalSelect(doc, objFrame, node,
+						std::move(directDeclName), expr.loc);
 				}
 			},
 			expr.data);
@@ -744,7 +1531,8 @@ class Evaluator {
 				slot.ast->nameLoc);
 			return std::nullopt;
 		}
-		if (activeDecls_.size() >= options_.limits.maxDependencyDepth) {
+		if (activeStaticDecls_.size() + activeDecls_.size() >=
+			options_.limits.maxDependencyDepth) {
 			addDiag("Limit", "reference dependency chain length exceeds limit",
 				slot.ast->nameLoc);
 			return std::nullopt;
@@ -930,6 +1718,302 @@ class Evaluator {
 		return Value::makeFloat(-v->asFloat());
 	}
 
+	std::optional<Value> evalUnaryNot(DocInstance &doc, ObjectFrame *objFrame,
+		const UnaryNotExprAst &node, const SourceLocation &loc) {
+		auto v = evalExpr(doc, objFrame, *node.rhs, std::nullopt);
+		if (!v.has_value())
+			return std::nullopt;
+		if (!v->isBool()) {
+			addDiag("Type",
+				"unary '!' requires Boolean, got " +
+					std::string(toString(v->kind())),
+				loc);
+			return std::nullopt;
+		}
+		return Value::makeBool(!v->asBool());
+	}
+
+	std::optional<bool> evalScalarEqual(
+		const Value &lhs, const Value &rhs, const SourceLocation &loc) {
+		if (lhs.isInt() && rhs.isInt())
+			return lhs.asInt() == rhs.asInt();
+		if (lhs.isFloat() && rhs.isFloat())
+			return lhs.asFloat() == rhs.asFloat();
+		if (lhs.isInt() && rhs.isFloat()) {
+			return compareIntFloat(lhs.asInt(), rhs.asFloat()) ==
+				std::strong_ordering::equal;
+		}
+		if (lhs.isFloat() && rhs.isInt()) {
+			return compareIntFloat(rhs.asInt(), lhs.asFloat()) ==
+				std::strong_ordering::equal;
+		}
+		if (lhs.isString() && rhs.isString())
+			return lhs.asString() == rhs.asString();
+		if (lhs.isBool() && rhs.isBool())
+			return lhs.asBool() == rhs.asBool();
+		addDiag("Type",
+			"cannot compare " + std::string(toString(lhs.kind())) + " and " +
+				std::string(toString(rhs.kind())),
+			loc);
+		return std::nullopt;
+	}
+
+	std::optional<std::strong_ordering> evalNumericOrder(
+		const Value &lhs, const Value &rhs, const SourceLocation &loc) {
+		if (!lhs.isNumber() || !rhs.isNumber()) {
+			addDiag("Type",
+				"ordering comparison requires Number operands, got " +
+					std::string(toString(lhs.kind())) + " and " +
+					std::string(toString(rhs.kind())),
+				loc);
+			return std::nullopt;
+		}
+		if (lhs.isInt() && rhs.isInt())
+			return lhs.asInt() <=> rhs.asInt();
+		if (lhs.isFloat() && rhs.isFloat()) {
+			const double a = lhs.asFloat();
+			const double b = rhs.asFloat();
+			if (a < b)
+				return std::strong_ordering::less;
+			if (a > b)
+				return std::strong_ordering::greater;
+			return std::strong_ordering::equal;
+		}
+		if (lhs.isInt() && rhs.isFloat())
+			return compareIntFloat(lhs.asInt(), rhs.asFloat());
+		const auto rev = compareIntFloat(rhs.asInt(), lhs.asFloat());
+		if (rev == std::strong_ordering::less)
+			return std::strong_ordering::greater;
+		if (rev == std::strong_ordering::greater)
+			return std::strong_ordering::less;
+		return std::strong_ordering::equal;
+	}
+
+	std::optional<Value> evalBinaryCmp(DocInstance &doc, ObjectFrame *objFrame,
+		const BinaryCmpExprAst &node, const SourceLocation &loc) {
+		auto lhs = evalExpr(doc, objFrame, *node.lhs, std::nullopt);
+		if (!lhs.has_value())
+			return std::nullopt;
+		auto rhs = evalExpr(doc, objFrame, *node.rhs, std::nullopt);
+		if (!rhs.has_value())
+			return std::nullopt;
+
+		if (node.op == CmpOp::Eq || node.op == CmpOp::Ne) {
+			auto eq = evalScalarEqual(*lhs, *rhs, loc);
+			if (!eq.has_value())
+				return std::nullopt;
+			return Value::makeBool(node.op == CmpOp::Eq ? *eq : !*eq);
+		}
+
+		auto ord = evalNumericOrder(*lhs, *rhs, loc);
+		if (!ord.has_value())
+			return std::nullopt;
+		switch (node.op) {
+		case CmpOp::Lt:
+			return Value::makeBool(*ord == std::strong_ordering::less);
+		case CmpOp::Le:
+			return Value::makeBool(*ord != std::strong_ordering::greater);
+		case CmpOp::Gt:
+			return Value::makeBool(*ord == std::strong_ordering::greater);
+		case CmpOp::Ge:
+			return Value::makeBool(*ord != std::strong_ordering::less);
+		case CmpOp::Eq:
+		case CmpOp::Ne:
+			break;
+		}
+		return std::nullopt;
+	}
+
+	std::optional<Value> evalBinaryLogic(DocInstance &doc,
+		ObjectFrame *objFrame, const BinaryLogicExprAst &node,
+		const SourceLocation &loc) {
+		auto lhs = evalExpr(doc, objFrame, *node.lhs, std::nullopt);
+		if (!lhs.has_value())
+			return std::nullopt;
+		if (!lhs->isBool()) {
+			addDiag("Type",
+				"logical operator requires Boolean operands, got " +
+					std::string(toString(lhs->kind())),
+				loc);
+			return std::nullopt;
+		}
+		if (node.op == LogicOp::And && !lhs->asBool())
+			return Value::makeBool(false);
+		if (node.op == LogicOp::Or && lhs->asBool())
+			return Value::makeBool(true);
+
+		auto rhs = evalExpr(doc, objFrame, *node.rhs, std::nullopt);
+		if (!rhs.has_value())
+			return std::nullopt;
+		if (!rhs->isBool()) {
+			addDiag("Type",
+				"logical operator requires Boolean operands, got " +
+					std::string(toString(rhs->kind())),
+				loc);
+			return std::nullopt;
+		}
+		return Value::makeBool(rhs->asBool());
+	}
+
+	std::optional<Value> finalizeSelectValue(
+		Value val, const StaticType &expected, const SourceLocation &loc) {
+		switch (expected.kind) {
+		case StaticType::Kind::Unknown:
+			return val;
+		case StaticType::Kind::Int:
+			if (!val.isInt()) {
+				addDiag("Type",
+					"select branch evaluated to " +
+						std::string(toString(val.kind())) + ", expected int64",
+					loc);
+				return std::nullopt;
+			}
+			return val;
+		case StaticType::Kind::Float:
+			if (val.isInt())
+				return Value::makeFloat(static_cast<double>(val.asInt()));
+			if (!val.isFloat()) {
+				addDiag("Type",
+					"select branch evaluated to " +
+						std::string(toString(val.kind())) +
+						", expected float64",
+					loc);
+				return std::nullopt;
+			}
+			return val;
+		case StaticType::Kind::Numeric:
+			if (!val.isNumber()) {
+				addDiag("Type",
+					"select branch evaluated to " +
+						std::string(toString(val.kind())) + ", expected Number",
+					loc);
+				return std::nullopt;
+			}
+			return val;
+		case StaticType::Kind::String:
+			if (!val.isString()) {
+				addDiag("Type",
+					"select branch evaluated to " +
+						std::string(toString(val.kind())) + ", expected String",
+					loc);
+				return std::nullopt;
+			}
+			return val;
+		case StaticType::Kind::Bool:
+			if (!val.isBool()) {
+				addDiag("Type",
+					"select branch evaluated to " +
+						std::string(toString(val.kind())) +
+						", expected Boolean",
+					loc);
+				return std::nullopt;
+			}
+			return val;
+		case StaticType::Kind::List:
+			if (!val.isList()) {
+				addDiag("Type",
+					"select branch evaluated to " +
+						std::string(toString(val.kind())) + ", expected List",
+					loc);
+				return std::nullopt;
+			}
+			return val;
+		case StaticType::Kind::Object:
+			if (!val.isObject() ||
+				val.asObject().type() != expected.objectType) {
+				const std::string actual = val.isObject()
+					? ("Object<" + val.asObject().type() + ">")
+					: std::string(toString(val.kind()));
+				addDiag("Type",
+					"select branch evaluated to " + actual +
+						", expected Object<" + expected.objectType + ">",
+					loc);
+				return std::nullopt;
+			}
+			return val;
+		}
+		return val;
+	}
+
+	std::optional<Value> evalSelect(DocInstance &doc, ObjectFrame *objFrame,
+		const SelectExprAst &node, std::optional<std::string> directDeclName,
+		const SourceLocation &loc) {
+		StaticType expected;
+		if (auto it = selectTypes_.find(&node); it != selectTypes_.end())
+			expected = it->second;
+
+		if (node.target != nullptr) {
+			auto targetVal =
+				evalExpr(doc, objFrame, *node.target, std::nullopt);
+			if (!targetVal.has_value())
+				return std::nullopt;
+			if (!targetVal->isNumber() && !targetVal->isString() &&
+				!targetVal->isBool()) {
+				addDiag("Type",
+					"'select' target must be Number, String, or Boolean, got " +
+						std::string(toString(targetVal->kind())),
+					node.target->loc);
+				return std::nullopt;
+			}
+
+			for (const auto &arm : node.arms) {
+				for (const auto &pat : arm.patterns) {
+					auto patVal = evalExpr(doc, objFrame, *pat, std::nullopt);
+					if (!patVal.has_value())
+						return std::nullopt;
+					auto eq = evalScalarEqual(*targetVal, *patVal, pat->loc);
+					if (!eq.has_value())
+						return std::nullopt;
+					if (*eq) {
+						auto res = evalExpr(doc, objFrame, *arm.result,
+							std::move(directDeclName));
+						if (!res.has_value())
+							return std::nullopt;
+						return finalizeSelectValue(
+							std::move(*res), expected, arm.result->loc);
+					}
+				}
+			}
+
+			auto elseVal = evalExpr(
+				doc, objFrame, *node.elseResult, std::move(directDeclName));
+			if (!elseVal.has_value())
+				return std::nullopt;
+			return finalizeSelectValue(
+				std::move(*elseVal), expected, node.elseResult->loc);
+		}
+
+		for (const auto &arm : node.arms) {
+			const auto &condExpr = *arm.patterns.front();
+			auto condVal = evalExpr(doc, objFrame, condExpr, std::nullopt);
+			if (!condVal.has_value())
+				return std::nullopt;
+			if (!condVal->isBool()) {
+				addDiag("Type",
+					"'when' condition must evaluate to Boolean, got " +
+						std::string(toString(condVal->kind())),
+					condExpr.loc);
+				return std::nullopt;
+			}
+			if (condVal->asBool()) {
+				auto res = evalExpr(
+					doc, objFrame, *arm.result, std::move(directDeclName));
+				if (!res.has_value())
+					return std::nullopt;
+				return finalizeSelectValue(
+					std::move(*res), expected, arm.result->loc);
+			}
+		}
+
+		auto elseVal = evalExpr(
+			doc, objFrame, *node.elseResult, std::move(directDeclName));
+		if (!elseVal.has_value())
+			return std::nullopt;
+		return finalizeSelectValue(
+			std::move(*elseVal), expected, node.elseResult->loc);
+		(void)loc;
+	}
+
 	std::optional<Value> evalBinary(DocInstance &doc, ObjectFrame *objFrame,
 		const BinaryExprAst &node, const SourceLocation &loc) {
 		auto lhs = evalExpr(doc, objFrame, *node.lhs, std::nullopt);
@@ -1089,8 +2173,10 @@ class Evaluator {
 	std::uint64_t nextObjectId_ = 1;
 	std::size_t allocatedStringBytes_ = 0;
 	std::vector<std::string> activeDecls_;
+	std::vector<std::string> activeStaticDecls_;
 	std::vector<std::filesystem::path> activeImports_;
 	std::unordered_map<std::string, std::shared_ptr<DocInstance>> importCache_;
+	std::unordered_map<const SelectExprAst *, StaticType> selectTypes_;
 };
 
 std::shared_ptr<const Document> exportDocTree(const DocInstance &src,

@@ -1,0 +1,8 @@
+# Network defaults imported by project.jv
+
+defaults = jv {
+  source = "defaults.jv"
+}
+
+host = defaults.bind_host
+port = 8443

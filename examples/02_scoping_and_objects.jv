@@ -1,0 +1,35 @@
+# Scoping, Forward References, and Nested Object Isolation
+
+# Top-level declarations are order-independent
+worker_count  = parallel_jobs * 2
+parallel_jobs = 8
+
+optimization = 2
+version      = 1
+global_mode  = "release"
+
+# Object type identifiers occupy a separate namespace from variable/field names
+config = config {
+  enabled = true
+}
+
+app = executable {
+  name    = "compiler"
+  version = 3
+
+  # Resolves 'optimization' on the RHS from top-level (2) because a field
+  # cannot reference itself directly
+  optimization = optimization
+
+  # Resolves 'name' and 'version' from sibling fields ("compiler", 3),
+  # and 'global_mode' from top-level ("release")
+  label = "{name}-v{version}-{global_mode}"
+
+  # Nested objects create their own isolated scope and do NOT inherit
+  # sibling fields from enclosing objects ('version' resolves to top-level 1)
+  nested = target_info {
+    parent_top_version = version
+    arch               = "arm64"
+    full_arch          = "{arch}-v{parent_top_version}"
+  }
+}

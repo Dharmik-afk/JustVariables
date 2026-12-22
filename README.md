@@ -1,13 +1,13 @@
 # JustVariables (`jv`)
 
-**JustVariables (JV)** is a minimal, declarative configuration language (`v1.2.0` Draft) and a dependency-free C++23 module library (`jv::jv`) for expressing structured configuration through immutable variable declarations.
+**JustVariables (JV)** is a minimal, declarative configuration language (`v1.3.0` Draft) and a dependency-free C++23 module library (`jv::jv`) for expressing structured configuration through immutable variable declarations.
 
-- **Language Specification**: See [SPEC.md](SPEC.md) for the complete normative v1.2.0 Draft specification, formal ABNF grammar, and error categories.
+- **Language Specification**: See [SPEC.md](SPEC.md) for the complete normative v1.3.0 Draft specification, formal ABNF grammar, and error categories.
 - **Coding Agents**: See [AGENTS.md](AGENTS.md) for repository layout, module invariants, and build/test workflows.
 
 ## Highlights
 
-- **Minimal & declarative**: Five core data types (`int64`/`float64` Numbers, `String`, `Boolean`, `List`, `Object`), order-independent references, lightweight arithmetic, single-pass string interpolation, and isolated `jv` namespaces—no functions, loops, conditionals, `null`, or mutable state.
+- **Minimal & declarative**: Five core data types (`int64`/`float64` Numbers, `String`, `Boolean`, `List`, `Object`), order-independent references, lightweight arithmetic, exact comparison and short-circuit logical operators, contextual `select` expressions with branch type unification, single-pass string interpolation, and isolated `jv` namespaces—no functions, loops, `null`, or mutable state.
 - **Three-layer separation**: Strictly separates core language semantics, parser/host I/O & limits, and consuming-application schema validation (see [SPEC.md](SPEC.md), Section 3).
 - **Deterministic & strict**: Eager evaluation across all declarations and imports, cycle detection, deterministic `float64` formatting, and no implicit type coercion outside string interpolation.
 - **Safe for untrusted configs**: Built-in resource `Limits`, string memory budgets, import sandboxing, and capped structured diagnostics (`ErrorReport`).
@@ -89,5 +89,5 @@ Exported from `export module jv;` ([src/jv.cppm](https://www.google.com/search?q
 
 | File | Contents |
 | :--- | :--- |
-| [SPEC.md](SPEC.md) | Full JustVariables `v1.2.0` (Draft) language specification, evaluation model, security/resource limits, formal ABNF grammar, and error categories. |
+| [SPEC.md](SPEC.md) | Full JustVariables `v1.3.0` (Draft) language specification, evaluation model, security/resource limits, formal ABNF grammar, and error categories. |
 | [AGENTS.md](AGENTS.md) | Contributor and coding-agent guide: exact build/test/format commands, C++23 module partition map, internal invariants, and common pitfalls. |

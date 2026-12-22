@@ -149,7 +149,7 @@ inline std::uint64_t Object::id() const noexcept { return data ? data->id : 0; }
 
 std::string_view toString(Value::Kind kind) noexcept;
 
-// Formats a finite IEEE 754 binary64 value using JV v1.2.0 Section 9.2 rules.
+// Formats a finite IEEE 754 binary64 value using JV v1.3.0 Section 9.2 rules.
 std::string formatFloatDefault(double value);
 
 struct HostNamespace {
@@ -196,6 +196,7 @@ struct Limits {
 	std::size_t maxObjectFields = 4096;
 	std::size_t maxStringMemoryBytes = 16 * 1024 * 1024;
 	std::size_t maxDiagnostics = 5;
+	std::size_t maxSelectArms = 4096;
 };
 
 struct EvalOptions {

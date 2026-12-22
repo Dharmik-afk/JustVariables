@@ -1,0 +1,50 @@
+# Basics: Numbers, Strings, Interpolation, Lists, and Objects
+
+# Numbers (int64 and float64)
+port        = 8080
+max_int_neg = -9223372036854775808
+ratio       = 1.25
+scientific  = 1.5e-4
+
+# Arithmetic (+, -, *, /, //, %) and multiline expressions inside (...)
+total_slots  = (
+  4 + 8 * 2
+)
+half_exact   = 5 / 2        # 2.5 (float64)
+floor_neg    = -7 // 2      # -4  (int64, floored toward -infinity)
+modulo_pos   = -7 % 3       # 2   (int64, sign matches divisor)
+double_minus = 5--3         # 8   (5 - (-3))
+
+# Quoted strings, escapes, single-pass interpolation, and format specifiers
+app_name    = "demo-api"
+version_num = 1.3
+greeting    = "Hello, {app_name + \"!\"}"
+build_tag   = "{app_name}-v{version_num:.1f}-p{port:05d}"
+literal_br  = "{{escaped braces}} and \u007Bliteral\u007D"
+
+# Raw strings (no escapes, no interpolation)
+regex_rule  = `^\d{2,4}-[a-z]+$`
+route_tmpl  = `/users/{id}/profile`
+
+# Booleans and comparisons
+is_prod     = false
+port_ok     = port >= 1024 && port <= 65535
+use_tls     = is_prod || port == 443
+
+# Lists (heterogeneous, optional trailing comma)
+tags = [
+  "http",
+  "v1",
+]
+mixed      = [1, "two", true, [3, 4]]
+first_tag  = tags[0]
+
+# Application object
+service = http_server {
+  name     = app_name
+  tag      = build_tag
+  port     = port
+  tls      = use_tls
+  tags     = tags
+  pattern  = regex_rule
+}

@@ -1,8 +1,8 @@
-# JustVariables (JV) Language Specification — v1.2.0 (Draft)
+# JustVariables (JV) Language Specification — v1.3.0 (Draft)
 
 | Property | Value |
 | :--- | :--- |
-| Specification Version | 1.2.0 |
+| Specification Version | 1.3.0 |
 | Status | Draft |
 | Filename Extension | `.jv` |
 | Media Type (Provisional) | `application/jv` (unregistered) |
@@ -13,7 +13,7 @@
 
 JustVariables (JV) is a minimal, declarative configuration language for expressing structured data through immutable variable declarations.
 
-JV provides typed values, structured objects, order-independent variable references, lightweight expressions, string interpolation, and modular composition through isolated namespaces. JV describes static configuration data, not general-purpose computation; it omits functions, loops, conditionals, null values, and mutable state.
+JV provides typed values, structured objects, order-independent variable references, lightweight arithmetic, comparison and logical operators, declarative `select` expressions, string interpolation, and modular composition through isolated namespaces. JV describes static configuration data, not general-purpose computation; it omits functions, loops, null values, and mutable state.
 
 ### 1.1 Design Objectives
 
@@ -71,7 +71,8 @@ JV is case-sensitive throughout.
 - Newlines (LF) are significant statement terminators:
   - Each top-level declaration MUST occupy its own logical line. Multiple top-level declarations on the same logical line are a syntax error.
   - Each object field declaration inside `{ ... }` MUST occupy its own logical line. Multiple field declarations on the same logical line are a syntax error.
-  - Inside list brackets `[ ... ]` and parentheses `( ... )`, newlines (and trailing comments preceding them) behave as horizontal whitespace between expression tokens, except within nested `{ ... }` object bodies where field declarations still require newline separation.
+  - Each `when` and `else` arm inside a `select` body MUST occupy its own logical line. Multiple `select` arms on the same logical line are a syntax error.
+  - Inside list brackets `[ ... ]`, parentheses `( ... )` (including `select( ... )` target parentheses), and after `,` between switch patterns in `when p1, p2 => ...`, newlines (and trailing comments preceding them) behave as horizontal whitespace between expression tokens, except within nested `{ ... }` object or `select` bodies where fields and arms still require newline separation.
 - JV has no explicit line-continuation token. Multiline expressions outside lists or parentheses MUST be enclosed in parentheses `( ... )`.
 
 ```jv
@@ -103,7 +104,7 @@ An identifier names a declaration, object type, object field, or variable refere
 
 ### 4.4 Reserved Keywords
 
-Only two identifiers are reserved keywords in v1.2.0:
+Only two identifiers are globally reserved keywords in v1.3.0:
 
 | Keyword | Meaning |
 | :--- | :--- |
@@ -112,7 +113,13 @@ Only two identifiers are reserved keywords in v1.2.0:
 
 Reserved keywords MUST NOT be used as declaration identifiers, field identifiers, or object type identifiers.
 
-The identifier `jv` is a contextual keyword reserved exclusively in object-type position: it is valid only as the direct right-hand side of a top-level declaration (`alias = jv { ... }`) and MUST NOT be used as an object type identifier anywhere else. It is not reserved as a variable name or field name. Words such as `if`, `for`, `import`, `source`, `host`, and `type` are ordinary identifiers.
+The following identifiers are contextual keywords:
+
+- `jv` is reserved exclusively in object-type position for top-level declarations (`alias = jv { ... }`) and MUST NOT be used as an object type identifier anywhere else. It remains a valid variable or field identifier.
+- `select` is reserved in primary-expression / object-type position when followed by `(` or `{` (`select(expr) { ... }` or `select { ... }`) and MUST NOT be used as an object type identifier (`ObjectSchema` or object literal). It remains a valid variable or field identifier.
+- `when` and `else` are contextual exclusively at arm-head position inside `select { ... }` and remain valid variable, field, and object type identifiers everywhere else.
+
+Words such as `if`, `for`, `import`, `source`, `host`, and `type` are ordinary identifiers.
 
 ## 5. Data Model and Literals
 
@@ -190,7 +197,7 @@ template = `/users/{id}`
 
 ### 5.3 Boolean
 
-Boolean literals are `true` and `false`. Arithmetic, comparison, and logical operators are not defined on Boolean values.
+Boolean literals are `true` and `false`. Boolean values support logical negation (`!`), short-circuit logical operators (`&&`, `||`), and equality comparisons (`==`, `!=`, and `select(target)` matching). Arithmetic operators and ordering comparisons (`<`, `<=`, `>`, `>=`) are not defined on Boolean values.
 
 ### 5.4 List
 
@@ -379,16 +386,65 @@ Postfix operators `.` (member access) and `[]` (list indexing) MUST be applied o
 
 When both operands of binary `+` are String, `+` concatenates their UTF-8 sequences. Mixing String with any other type in `+` MUST produce a type error.
 
-### 8.4 Precedence and Associativity
+### 8.4 Comparison Operators
+
+JV provides six non-associative binary comparison operators returning Boolean:
+
+- **Equality (`==`, `!=`)**: Defined strictly on same-category scalar values: `Number` with `Number` (`int64` and finite `float64`), `String` with `String`, and `Boolean` with `Boolean`. Comparing `List`, `Object`, `Namespace`, or mismatched scalar categories (e.g., `1 == "1"`, `1 == true`, `"true" == true`) MUST produce a `Type` error.
+- **Ordering (`<`, `<=`, `>`, `>=`)**: Defined strictly on `Number` operands (`int64` and finite `float64`). Applying ordering comparisons to `String`, `Boolean`, `List`, `Object`, or `Namespace` MUST produce a `Type` error.
+- **Exact Numeric Comparison**: Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) and `select(target)` matching between `int64` and finite `float64` MUST perform exact mathematical comparison—preserving transitivity above $2^{53}$ (e.g., `9007199254740993 == 9007199254740992.0` is `false`; `9223372036854775807 < 9223372036854775808.0` is `true`) and treating `-0.0 == 0` as `true`.
+- **Non-Associative**: Chained comparisons (`0 <= x < 10`, `a == b == c`) MUST be rejected as syntax errors.
+
+### 8.5 Logical Operators
+
+- **Unary `!`**: Requires a Boolean operand and produces its Boolean negation.
+- **Logical `&&` and `||`**: Require Boolean operands and evaluate left-to-right with short-circuiting:
+  - `false && rhs` evaluates to `false` without evaluating `rhs` at runtime.
+  - `true || rhs` evaluates to `true` without evaluating `rhs` at runtime.
+  - Both operands MUST still pass Phase 1 static type and dependency checks (Section 10.1).
+
+### 8.6 `select` Expressions
+
+JV provides a declarative `select` expression in two contextual forms:
+
+```jv
+# Switch form
+port = select(env) {
+  when "prod", "staging" => 443
+  when "dev" => 8080
+  else => 3000
+}
+
+# Conditional form
+workers = select {
+  when cpu_count > 8 => 16
+  when cpu_count > 2 => cpu_count * 2
+  else => 2
+}
+```
+
+- **Mandatory `when` and `else`**: Every `select` expression MUST contain at least one `when` arm and MUST end with a single `else => expression` arm.
+- **Transparent Scoping**: `select` does not introduce an object scope; target, pattern, condition, and result expressions all resolve in the immediately enclosing scope (sibling fields of an enclosing object first, then top-level declarations).
+- **Single-Type Unification**: All `when` and `else` branch result expressions MUST unify to a single static type across an 8-state lattice (`Int`, `Float`, `Numeric`, `String`, `Bool`, `List`, `Object<T>`, `Unknown`):
+  - Mixing `int64` and `float64` across branches unifies to `float64` and unconditionally promotes any winning `int64` branch value to `float64` (e.g., `2` becomes `2.0`).
+  - `Object` branches MUST share the exact same object type identifier (`Object<T>`).
+  - Returning a `jv` namespace from any branch is a `Composition (jv)` error.
+- **Switch Matching**: In `select(target) { ... }`, `target` and every `when` pattern MUST be same-category scalar values (`Number`, `String`, or `Boolean`) using exact scalar equality (`==`). Comma-separated patterns in a `when` arm match left-to-right if any pattern equals `target`.
+- **Conditional Matching**: In `select { ... }`, each `when` condition MUST evaluate to Boolean and arms are tested top-to-bottom until the first `true` condition.
+
+### 8.7 Precedence and Associativity
 
 From highest precedence to lowest:
 
 | Precedence | Operators | Associativity | Notes |
 | :--- | :--- | :--- | :--- |
 | 1 | `.`, `[]` | Left-to-right | Identifier-rooted references only |
-| 2 | Unary `+`, `-` | Right-to-left | Chainable; no `--` token (`5--3` is `5 - (-3)`) |
+| 2 | Unary `+`, `-`, `!` | Right-to-left | Chainable; no `--` token (`5--3` is `5 - (-3)`) |
 | 3 | `*`, `/`, `//`, `%` | Left-to-right | Multiplicative |
 | 4 | Binary `+`, `-` | Left-to-right | Additive / string concatenation |
+| 5 | `==`, `!=`, `<`, `<=`, `>`, `>=` | Non-associative | Chaining is a syntax error |
+| 6 | `&&` | Left-to-right | Short-circuit logical AND |
+| 7 | `||` | Left-to-right | Short-circuit logical OR |
 
 Parentheses `( ... )` override precedence for value expressions.
 
@@ -472,19 +528,24 @@ format-type = %s"d" / %s"i" / %s"u" / %s"f" / %s"e" / %s"g" / %s"s"
 
 ## 10. Evaluation Model and Diagnostics
 
-### 10.1 Eager Evaluation
+### 10.1 Eager Validation, Two-Phase Checking & Short-Circuit Evaluation
 
-Implementations MUST eagerly evaluate and validate every top-level declaration, object field, list element, and `jv` declaration across every loaded document, regardless of whether a declaration is referenced elsewhere.
+Implementations MUST eagerly validate and evaluate every top-level declaration, object field, list element, and `jv` declaration across every loaded document, regardless of whether a declaration is referenced elsewhere.
 
 For example, `unused = 1 / 0` or an unreferenced `bad = jv { source = "missing.jv" }` MUST always produce an error.
+
+Expressions containing `select`, `&&`, and `||` follow a two-phase evaluation model:
+
+1. **Phase 1 (Static Check across all branches and operands)**: Resolve all identifiers in enclosing scopes, register dependency edges for cycle detection (catching circular dependencies even inside untaken arms), validate scalar/boolean/arithmetic operand types, validate format-specifier types, validate switch target/pattern type compatibility, and unify all `select` branch result types.
+2. **Phase 2 (Short-Circuit Runtime Evaluation)**: Evaluate only the switch target (if present), tested `when` patterns/conditions top-to-bottom, and the single winning result branch (or `else`), promoting a winning `int64` to `float64` when the unified `select` type is `float64`. Similarly, `&&` and `||` evaluate their right-hand operand only when not short-circuited by the left-hand operand.
 
 ### 10.2 Conceptual Processing Pipeline
 
 1. **Decode & Validate UTF-8**: Strip optional leading BOM, validate UTF-8, and normalize CRLF to LF.
-2. **Lex & Parse**: Produce syntax trees enforcing newline separation, non-empty objects, top-level-only `jv` blocks, and identifier-rooted postfix access.
+2. **Lex & Parse**: Produce syntax trees enforcing newline separation, non-empty objects and `select` bodies, top-level-only `jv` blocks, non-associative comparisons, and identifier-rooted postfix access.
 3. **Register Declarations**: Register all top-level identifiers in the document's symbol table and reject duplicates.
-4. **Demand-Driven Memoized Evaluation with Cycle Detection**: Evaluate declarations on demand when referenced, tracking an active evaluation stack across top-level declarations, sibling fields, and imported documents. Whenever a `jv` declaration is evaluated, its `source` or `host` expression is evaluated first in the containing document's top-level scope; for `source`, the target document is loaded (or retrieved from the deduplication cache), parsed, registered, and evaluated before returning its namespace binding. Any attempt to enter a declaration, sibling field, or document already on the active stack MUST immediately report a circular-dependency or circular-import error.
-5. **Eager Validation Sweep**: Iterate through every top-level declaration in the root document (and every loaded document) and trigger evaluation for any declaration not yet evaluated, guaranteeing full validation of all expressions, interpolations, `jv` bindings, and type/range checks.
+4. **Two-Phase Demand-Driven Memoized Evaluation with Cycle Detection**: Perform Phase 1 static checking and Phase 2 memoized evaluation on demand when referenced, tracking active evaluation stacks across top-level declarations, sibling fields, and imported documents. Whenever a `jv` declaration is evaluated, its `source` or `host` expression is evaluated first in the containing document's top-level scope; for `source`, the target document is loaded (or retrieved from the deduplication cache), parsed, registered, and evaluated before returning its namespace binding. Any attempt to enter a declaration, sibling field, or document already on an active stack MUST immediately report a circular-dependency or circular-import error.
+5. **Eager Validation Sweep**: Iterate through every top-level declaration in the root document (and every loaded document) and trigger evaluation for any declaration not yet evaluated, guaranteeing full static and runtime validation of all expressions, interpolations, `jv` bindings, and type/range checks.
 
 ### 10.3 Diagnostics
 
@@ -509,6 +570,7 @@ Consistent with RFC 8259, implementations MAY enforce limits on document size, n
 | Active import nesting depth | 64 levels |
 | Elements per list | 65,536 elements |
 | Fields per object | 4,096 fields |
+| `when` arms per `select` (`max_select_arms`) | 4,096 arms |
 
 ### 11.2 Security Considerations
 
@@ -609,31 +671,56 @@ jv-field        = ( %s"source" / %s"host" ) ws "=" ws expression
 
 ; --- Single-Line Expressions (outside parentheses and list brackets) ---
 
-expression      = additive-expr
-
-additive-expr   = mult-expr *( ws ( "+" / "-" ) ws mult-expr )
-
-mult-expr       = unary-expr *( ws ( "*" / "//" / "/" / "%" ) ws unary-expr )
-
-unary-expr      = ( "+" / "-" ) ws unary-expr
-                / primary-expr
-
-primary-expr    = literal
-                / list-expr
-                / object-expr
-                / reference-expr
-                / "(" ws-nl ml-expression ws-nl ")"
+expression       = or-expr
+or-expr          = and-expr *( ws "||" ws and-expr )
+and-expr         = cmp-expr *( ws "&&" ws cmp-expr )
+cmp-expr         = additive-expr [ ws cmp-op ws additive-expr ]
+additive-expr    = mult-expr *( ws ( "+" / "-" ) ws mult-expr )
+mult-expr        = unary-expr *( ws ( "*" / "//" / "/" / "%" ) ws unary-expr )
+unary-expr       = ( "+" / "-" / "!" ) ws unary-expr
+                 / primary-expr
 
 ; --- Multiline Expressions (inside parentheses and list brackets) ---
 
-ml-expression   = ml-additive-expr
-
+ml-expression    = ml-or-expr
+ml-or-expr       = ml-and-expr *( ws-nl "||" ws-nl ml-and-expr )
+ml-and-expr      = ml-cmp-expr *( ws-nl "&&" ws-nl ml-cmp-expr )
+ml-cmp-expr      = ml-additive-expr [ ws-nl cmp-op ws-nl ml-additive-expr ]
 ml-additive-expr = ml-mult-expr *( ws-nl ( "+" / "-" ) ws-nl ml-mult-expr )
+ml-mult-expr     = ml-unary-expr *( ws-nl ( "*" / "//" / "/" / "%" ) ws-nl ml-unary-expr )
+ml-unary-expr    = ( "+" / "-" / "!" ) ws-nl ml-unary-expr
+                 / primary-expr
 
-ml-mult-expr    = ml-unary-expr *( ws-nl ( "*" / "//" / "/" / "%" ) ws-nl ml-unary-expr )
+cmp-op           = "==" / "!=" / "<=" / ">=" / "<" / ">"
 
-ml-unary-expr   = ( "+" / "-" ) ws-nl ml-unary-expr
-                / primary-expr
+; --- Primary & Select Expressions ---
+
+primary-expr     = literal
+                 / list-expr
+                 / select-expr
+                 / object-expr
+                 / reference-expr
+                 / "(" ws-nl ml-expression ws-nl ")"
+
+select-expr      = select-switch / select-cond
+
+select-switch    = %s"select" ws "(" ws-nl ml-expression ws-nl ")" ws "{" ws-nl
+                   switch-arm *( nl-sep switch-arm )
+                   nl-sep select-else
+                   ws-nl "}"
+
+select-cond      = %s"select" ws "{" ws-nl
+                   cond-arm *( nl-sep cond-arm )
+                   nl-sep select-else
+                   ws-nl "}"
+
+switch-arm       = %s"when" 1*wschar expression *( ws "," ws-nl expression )
+                   ws "=>" ws expression
+
+cond-arm         = %s"when" 1*wschar expression
+                   ws "=>" ws expression
+
+select-else      = %s"else" ws "=>" ws expression
 
 ; --- References, Lists, and Objects ---
 
@@ -645,7 +732,7 @@ list-expr       = "[" ws-nl
                   [ ml-expression *( ws-nl "," ws-nl ml-expression ) [ ws-nl "," ] ]
                   ws-nl "]"
 
-; Semantic constraint: type-ident MUST NOT be "jv", "true", or "false".
+; Semantic constraint: type-ident MUST NOT be "jv", "select", "true", or "false".
 object-expr     = identifier ws "{" ws-nl
                   field-decl *( nl-sep field-decl )
                   ws-nl "}"
@@ -706,13 +793,13 @@ non-ascii       = %x80-D7FF / %xE000-10FFFF   ; Valid non-ASCII Unicode scalars
 | Category | Examples |
 | :--- | :--- |
 | `Encoding / Lexical` | Invalid UTF-8, surrogate code point, bare CR, forbidden control character, unknown escape, malformed number, `int64` literal overflow |
-| `Syntax` | Empty document, multiple declarations/fields on one line, empty object `{}`, non-top-level `jv` block, postfix `.`/`[]` on non-identifier, whitespace before `.`/`[` or after `.`, unclosed delimiter or interpolation brace |
-| `Declaration / Scope` | Duplicate top-level identifier, duplicate object field, undefined identifier, top-level self-reference, circular dependency |
-| `Type` | Non-numeric arithmetic, mixed String + Number, list arithmetic, non-`int64` list index, field access on non-object, non-string `jv` `source` or `host` |
+| `Syntax` | Empty document, multiple declarations/fields/select-arms on one line, empty object `{}`, `select` without `when` or `else`, chained comparisons (`0 <= x < 10`), non-top-level `jv` block, postfix `.`/`[]` on non-identifier (including `select { ... }.a`), whitespace before `.`/`[` or after `.`, unclosed delimiter or interpolation brace, `select` inside interpolation |
+| `Declaration / Scope` | Duplicate top-level identifier, duplicate object field, undefined identifier (including in untaken `select` branches), top-level self-reference, circular dependency (including through untaken `select` branches) |
+| `Type` | Non-numeric arithmetic, mixed String + Number, list arithmetic, non-`int64` list index, field access on non-object, non-string `jv` `source` or `host`, non-Boolean `!`/`&&`/`||`/`when` condition, ordering comparison on non-Number, cross-type or non-scalar equality (`==`, `!=`, `select(target)`), `select` branch type mismatch |
 | `Evaluation / Arithmetic` | Division/modulo by zero, `int64` arithmetic overflow, non-finite `float64` (`Inf`/`NaN`), negative or out-of-bounds list index, undeclared field access |
 | `Formatting` | Invalid format specifier, `float64` passed to `d`/`i`/`u`, negative `int64` passed to `u`, `0`-pad or precision on `s`, interpolating List/Object/Namespace |
 | `Composition (jv)` | Missing/extra/duplicate `jv` field, both `source` and `host` present, empty `source`/`host`, missing document, unregistered host namespace, circular import, copying or storing a namespace |
-| `Limit` | Exceeded identifier length, nesting depth, dependency chain, import depth, collection size, or string memory budget (including format width padding) |
+| `Limit` | Exceeded identifier length, nesting depth, dependency chain, import depth, collection size, `select` arm count, or string memory budget (including format width padding) |
 
 ## Normative References
 

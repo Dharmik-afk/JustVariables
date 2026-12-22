@@ -57,8 +57,8 @@ jv::Document parseOk(std::string_view src, const jv::EvalOptions &opts = {}) {
 }
 
 void expectErr(std::string_view src, std::string_view expectedCategory,
-	std::string_view expectedSubstr, int line,
-	const jv::EvalOptions &opts = {}) {
+	std::string_view expectedSubstr, int line, const jv::EvalOptions &opts = {},
+	std::size_t expectedDiagLine = 0) {
 	auto res = jv::parseString(src, "<test>", opts);
 	if (res.has_value()) {
 		fail("Expected error containing '" + std::string(expectedSubstr) +
@@ -75,6 +75,15 @@ void expectErr(std::string_view src, std::string_view expectedCategory,
 			line);
 		return;
 	}
+	if (expectedDiagLine != 0 && !res.error().diagnostics.empty() &&
+		res.error().diagnostics.front().location.line != expectedDiagLine) {
+		fail("Expected diagnostic at line " + std::to_string(expectedDiagLine) +
+				" but got line " +
+				std::to_string(res.error().diagnostics.front().location.line) +
+				" (" + formatted + ")",
+			line);
+		return;
+	}
 	if (!expectedSubstr.empty() &&
 		formatted.find(expectedSubstr) == std::string::npos) {
 		fail("Expected substring '" + std::string(expectedSubstr) + "' in:\n" +
@@ -84,6 +93,8 @@ void expectErr(std::string_view src, std::string_view expectedCategory,
 }
 
 #define EXPECT_ERR(src, cat, substr) expectErr(src, cat, substr, __LINE__)
+#define EXPECT_ERR_AT(src, cat, substr, diagLine)                              \
+	expectErr(src, cat, substr, __LINE__, {}, diagLine)
 
 void testUtf8BomLineEndingsAndControls() {
 	// Leading BOM stripped cleanly
@@ -931,6 +942,456 @@ void testQueryApisAndTypedGetters() {
 		6); // core, app, meta, helper, shared_lib, sub_exe
 }
 
+void testSelectHappyPaths() {
+	// Switch & conditional forms, multi-value patterns (including multiline),
+	// nested select, object sibling scope, top-level Object declaredName.
+	{
+		auto doc = parseOk(R"(
+env = "staging"
+cpu = 6
+default_host = "0.0.0.0"
+
+port = select(
+  env
+) {
+  when "prod",
+       "staging" => 443
+  when "dev" => 8080
+  else => 3000
+}
+
+workers = select {
+  when cpu > 8 => 16
+  when cpu > 2 => select(env) {
+    when "prod" => cpu * 4
+    else => cpu * 2
+  }
+  else => 2
+}
+
+flag_num = select(cpu > 4) {
+  when true => 1
+  else => 0
+}
+
+num_match = select(2) {
+  when 2.0 => "exact"
+  else => "miss"
+}
+
+server = http_server {
+  env = "dev"
+  host = default_host
+  port = select(env) {
+    when "dev" => 8081
+    else => 443
+  }
+  label = select {
+    when port == 8081 => "{host}:dev"
+    else => "{host}:prod" }
+}
+
+svc = select {
+  when env == "staging" => http_server {
+    port = 8443
+  }
+  else => http_server {
+    port = 80
+  }
+}
+)");
+		CHECK(doc.getInt("port") == 443);
+		CHECK(doc.getInt("workers") == 12);
+		CHECK(doc.getInt("flag_num") == 1);
+		CHECK(doc.getString("num_match") == "exact");
+
+		const auto *srv = doc.findObject("server", "http_server");
+		CHECK(srv != nullptr);
+		if (srv) {
+			CHECK(srv->getInt("port") == 8081);
+			CHECK(srv->getString("label") == "0.0.0.0:dev");
+		}
+		const auto *svc = doc.findObject("svc", "http_server");
+		CHECK(svc != nullptr);
+		if (svc) {
+			CHECK(svc->declaredName() == "svc");
+			CHECK(svc->getInt("port") == 8443);
+		}
+	}
+
+	// select inside jv { source = ... } short-circuits the unused path.
+	{
+		ScopedTempDir tmp("select_import");
+		writeTextFile(tmp.path / "prod.jv", "port = 443\n");
+		writeTextFile(tmp.path / "main.jv",
+			"mode = \"prod\"\n"
+			"cfg = jv {\n"
+			"  source = select(mode) {\n"
+			"    when \"prod\" => \"prod.jv\"\n"
+			"    else => \"does_not_exist.jv\"\n"
+			"  }\n"
+			"}\n"
+			"p = cfg.port\n");
+		jv::Parser p;
+		p.sandboxRoot(tmp.path);
+		auto res = p.parseFile(tmp.path / "main.jv");
+		CHECK(res.has_value());
+		if (res)
+			CHECK(res->getInt("p") == 443);
+	}
+}
+
+void testSelectNumericUnification() {
+	auto doc = parseOk(R"(
+a = select {
+  when true => 2
+  else => 3.5
+}
+b = select {
+  when false => 3.5
+  else => 2
+}
+c = select {
+  when true => select {
+    when true => 2
+    else => 3
+  }
+  else => 1.5
+}
+d = select {
+  when true => select {
+    when true => 2
+    else => 3.5
+  }
+  else => 1
+}
+e = select {
+  when false => select {
+    when true => 2
+    else => 3.5
+  }
+  else => 1
+}
+items = [2]
+f = select {
+  when true => items[0]
+  else => 3.5
+}
+obj = select {
+  when true => cfg {
+    port = 80
+  }
+  else => cfg {
+    port = 80.0
+  }
+}
+obj_port = obj.port
+)");
+	CHECK(doc.find("a")->isFloat() && doc.find("a")->asFloat() == 2.0);
+	CHECK(doc.find("b")->isFloat() && doc.find("b")->asFloat() == 2.0);
+	CHECK(doc.find("c")->isFloat() && doc.find("c")->asFloat() == 2.0);
+	CHECK(doc.find("d")->isFloat() && doc.find("d")->asFloat() == 2.0);
+	CHECK(doc.find("e")->isFloat() && doc.find("e")->asFloat() == 1.0);
+	CHECK(doc.find("f")->isFloat() && doc.find("f")->asFloat() == 2.0);
+	CHECK(doc.find("obj_port")->isInt() && doc.find("obj_port")->asInt() == 80);
+
+	// Unknown (float64 at runtime) unified with Int fails runtime check.
+	EXPECT_ERR("items = [2.5]\nx = select {\n  when true => items[0]\n  else "
+			   "=> 2\n}\n",
+		"Type", "expected int64");
+}
+
+void testComparisonsAndLogicalOperators() {
+	auto doc = parseOk(R"(
+big_eq = 9007199254740993 == 9007199254740992.0
+big_gt = 9007199254740993 > 9007199254740992.0
+neg_zero_eq = -0.0 == 0
+neg_zero_ne = -0.0 != 0
+neg_zero_lt = -0.0 < 0
+max_lt = 9223372036854775807 < 9223372036854775808.0
+min_eq = -9223372036854775808 == -9223372036854775808.0
+min_gt = -9223372036854775808 > -1e20
+frac_pos = 0 > -0.5
+frac_neg = -1 < -0.5
+subnormal = 0 > -5e-324
+str_eq = "abc" == "abc"
+str_ne = "abc" != "def"
+bool_eq = true == true
+bool_ne = true != false
+prec1 = !false && true
+prec2 = !true || false
+prec3 = !!true
+prec4 = 1 + 2 == 3 && 4 * 2 > 7 || false
+prec5 = true || false && false
+ml = (
+  1 <= 2 &&
+  2 < 3 ||
+  false
+)
+interp_cmp = "{1 + 1 == 2 && !false}"
+)");
+	CHECK(doc.getBool("big_eq") == false);
+	CHECK(doc.getBool("big_gt") == true);
+	CHECK(doc.getBool("neg_zero_eq") == true);
+	CHECK(doc.getBool("neg_zero_ne") == false);
+	CHECK(doc.getBool("neg_zero_lt") == false);
+	CHECK(doc.getBool("max_lt") == true);
+	CHECK(doc.getBool("min_eq") == true);
+	CHECK(doc.getBool("min_gt") == true);
+	CHECK(doc.getBool("frac_pos") == true);
+	CHECK(doc.getBool("frac_neg") == true);
+	CHECK(doc.getBool("subnormal") == true);
+	CHECK(doc.getBool("str_eq") == true);
+	CHECK(doc.getBool("str_ne") == true);
+	CHECK(doc.getBool("bool_eq") == true);
+	CHECK(doc.getBool("bool_ne") == true);
+	CHECK(doc.getBool("prec1") == true);
+	CHECK(doc.getBool("prec2") == false);
+	CHECK(doc.getBool("prec3") == true);
+	CHECK(doc.getBool("prec4") == true);
+	CHECK(doc.getBool("prec5") == true);
+	CHECK(doc.getBool("ml") == true);
+	CHECK(doc.getString("interp_cmp") == "true");
+
+	// Strict type enforcement on ordering, equality, and logical operators.
+	EXPECT_ERR_AT("x = \"a\" < \"b\"\n", "Type", "Number", 1);
+	EXPECT_ERR_AT("x = true < false\n", "Type", "Number", 1);
+	EXPECT_ERR_AT("x = 1 == \"1\"\n", "Type", "compare", 1);
+	EXPECT_ERR_AT("x = 1 != true\n", "Type", "compare", 1);
+	EXPECT_ERR_AT("x = \"true\" == true\n", "Type", "compare", 1);
+	EXPECT_ERR_AT("x = [1] == [1]\n", "Type", "equality", 1);
+	EXPECT_ERR_AT("a = t { x = 1 }\nb = t { x = 1 }\nc = a == b\n", "Type",
+		"equality", 3);
+	EXPECT_ERR_AT("x = !1\n", "Type", "Boolean", 1);
+	EXPECT_ERR_AT("x = 1 && true\n", "Type", "Boolean", 1);
+	EXPECT_ERR_AT("x = false || 0\n", "Type", "Boolean", 1);
+	EXPECT_ERR("x = a & b\n", "Encoding / Lexical", "'&&'");
+	EXPECT_ERR("x = a | b\n", "Encoding / Lexical", "'||'");
+	EXPECT_ERR("x = !-9223372036854775808\n", "Encoding / Lexical", "overflow");
+}
+
+void testSelectShortCircuitAndStaticErrors() {
+	// Short-circuit guards pass without triggering runtime errors.
+	{
+		auto doc = parseOk(R"(
+w = 0
+t = 10
+ratio = select {
+  when w > 0 => t / w
+  else => 0
+}
+has = false
+items = []
+first = select {
+  when has => items[0]
+  else => "none"
+}
+n = -1
+fmt_u = select {
+  when n >= 0 => "{n:u}"
+  else => "neg"
+}
+sc_and = false && (1 / 0 == 0)
+sc_or = true || (1 / 0 == 0)
+obj_guard = select {
+  when false => cfg {
+    bad = 1 // 0
+  }
+  else => cfg {
+    bad = 1
+  }
+}
+base_cfg = defs {
+  host = "localhost"
+}
+opt_port = select {
+  when false => base_cfg.port
+  else => 8080
+}
+)");
+		CHECK(doc.find("ratio")->isFloat() &&
+			doc.find("ratio")->asFloat() == 0.0);
+		CHECK(doc.getString("first") == "none");
+		CHECK(doc.getString("fmt_u") == "neg");
+		CHECK(doc.getBool("sc_and") == false);
+		CHECK(doc.getBool("sc_or") == true);
+		CHECK(doc.find("obj_guard")->asObject().getInt("bad") == 1);
+		CHECK(doc.getInt("opt_port") == 8080);
+	}
+
+	// Static errors caught even inside untaken branches / right-hand operands.
+	EXPECT_ERR_AT("x = select {\n  when true => 1\n  else => missing_var\n}\n",
+		"Declaration / Scope", "undefined identifier 'missing_var'", 3);
+	EXPECT_ERR_AT("x = select {\n  when true => 1\n  else => x\n}\n",
+		"Declaration / Scope", "circular dependency", 1);
+	EXPECT_ERR_AT("a = select {\n  when false => b\n  else => 1\n}\n"
+				  "b = select {\n  when false => a\n  else => 2\n}\n",
+		"Declaration / Scope", "circular dependency", 1);
+	EXPECT_ERR_AT("x = select {\n  when false => o.a\n  else => 1\n}\n"
+				  "o = t {\n  a = x\n}\n",
+		"Declaration / Scope", "circular dependency", 1);
+	EXPECT_ERR_AT("x = select {\n  when false => ns.v\n  else => \"a\"\n}\n"
+				  "ns = jv {\n  source = \"{x}.jv\"\n}\n",
+		"Declaration / Scope", "circular dependency", 1);
+	EXPECT_ERR_AT("x = select {\n  when true => \"8080\"\n  else => 443\n}\n",
+		"Type", "mismatch", 3);
+	EXPECT_ERR_AT("x = select {\n  when true => s3 { a = 1 }\n  else => fs { a "
+				  "= 1 }\n}\n",
+		"Type", "Object<s3> vs Object<fs>", 3);
+	EXPECT_ERR_AT(
+		"x = select {\n  when false => \"{1.5:d}\"\n  else => \"ok\"\n}\n",
+		"Formatting", "requires int64", 2);
+	EXPECT_ERR_AT(
+		"l = [1]\nx = select {\n  when false => \"{l}\"\n  else => \"ok\"\n}\n",
+		"Formatting", "List", 3);
+	EXPECT_ERR_AT("x = select(1) {\n  when 1 => \"a\"\n  when \"2\" => \"b\"\n"
+				  "  else => \"c\"\n}\n",
+		"Type", "does not match target type", 3);
+	EXPECT_ERR_AT(
+		"x = select {\n  when true => 1\n  when 42 => 2\n  else => 3\n}\n",
+		"Type", "Boolean", 3);
+	EXPECT_ERR_AT("x = false && (1 + \"x\" == 2)\n", "Type", "operator", 1);
+	EXPECT_ERR_AT("x = select([1]) {\n  when 1 => 1\n  else => 2\n}\n", "Type",
+		"target", 1);
+	EXPECT_ERR_AT("x = select(1) {\n  when [1] => 1\n  else => 2\n}\n", "Type",
+		"pattern", 2);
+
+	{
+		jv::EvalOptions opts;
+		opts.hostNamespaces["env"].set("a", jv::Value::makeInt(1));
+		expectErr("ns = jv { host = \"env\" }\n"
+				  "x = select {\n  when true => 1\n  else => ns\n}\n",
+			"Composition (jv)", "first-class", __LINE__, opts, 4);
+		expectErr("ns = jv { host = \"env\" }\n"
+				  "x = select {\n  when false => ns.missing\n  else => 1\n}\n",
+			"Composition (jv)", "undefined member", __LINE__, opts, 3);
+	}
+}
+
+void testSelectSyntaxKeywordsSchemasAndLimits() {
+	// Contextual keywords 'select', 'when', and 'else' remain valid
+	// identifiers in variable, field, and (for when/else) object-type
+	// positions.
+	{
+		auto doc = parseOk(R"(
+select = 10
+when = true
+else = 20
+
+r1 = select(select) {
+  when 10 => else
+  else => select
+}
+
+r2 = select {
+  when when => else
+  else => 0
+}
+
+o1 = when {
+  select = 1
+  when = 2
+  else = 3
+}
+
+o2 = else {
+  a = 4
+}
+
+s = "{select}"
+)");
+		CHECK(doc.getInt("r1") == 20);
+		CHECK(doc.getInt("r2") == 20);
+		CHECK(doc.getObject("o1", "when")->getInt("select") == 1);
+		CHECK(doc.getObject("o1", "when")->getInt("when") == 2);
+		CHECK(doc.getObject("o1", "when")->getInt("else") == 3);
+		CHECK(doc.getObject("o2", "else")->getInt("a") == 4);
+		CHECK(doc.getString("s") == "10");
+	}
+
+	// Syntax errors
+	EXPECT_ERR("o = select { a = 1 }\n", "Syntax", "'when'");
+	EXPECT_ERR("x = select {\n  when true => 1\n}\n", "Syntax", "else");
+	EXPECT_ERR("x = select {\n  else => 1\n}\n", "Syntax", "when");
+	EXPECT_ERR("x = select {}\n", "Syntax", "when");
+	EXPECT_ERR(
+		"x = select {\n  when true => 1\n  else => 2\n  when false => 3\n}\n",
+		"Syntax", "final arm");
+	EXPECT_ERR("x = select {\n  when true => 1\n  else => 2\n  else => 3\n}\n",
+		"Syntax", "final arm");
+	EXPECT_ERR(
+		"x = select { when true => 1 else => 2 }\n", "Syntax", "newline");
+	EXPECT_ERR("x = select {\n  when true, false => 1\n  else => 2\n}\n",
+		"Syntax", "switch-form");
+	EXPECT_ERR("x = select(1) {\n  when 1, => 2\n  else => 3\n}\n", "Syntax",
+		"expression");
+	EXPECT_ERR("x = select {\n  when true =>\n  1\n  else => 2\n}\n", "Syntax",
+		"expression");
+	EXPECT_ERR("x = select {\n  when true\n  => 1\n  else => 2\n}\n", "Syntax",
+		"'=>'");
+	EXPECT_ERR("x = select {\n  when(true) => 1\n  else => 2\n}\n", "Syntax",
+		"whitespace");
+	EXPECT_ERR_AT("x = 0\ny = 0 <= x < 10\n", "Syntax", "chained", 2);
+	EXPECT_ERR_AT("x = 1 == 1 == true\n", "Syntax", "chained", 1);
+	EXPECT_ERR("x = (1 < 2\n < 3)\n", "Syntax", "chained");
+	EXPECT_ERR(
+		"o = t { a = 1 }\nx = select {\n  when true => o\n  else => o\n}.a\n",
+		"Syntax", "identifier-rooted");
+	EXPECT_ERR("x = select {\n  when true => [1]\n  else => [2]\n}[0]\n",
+		"Syntax", "identifier-rooted");
+	EXPECT_ERR("x = \"{select { when true => 1 else => 2 }}\"\n", "Syntax",
+		"interpolation");
+	EXPECT_ERR(
+		"x = \"{select {\n  when true => 1\n  else => 2\n}}\"\n", "Syntax", "");
+
+	// Schema & host object type rejection for 'select'
+	{
+		jv::Parser p;
+		p.registerObject("select");
+		expectErr("x = 1\n", "Schema", "invalid object schema", __LINE__,
+			p.options());
+	}
+	{
+		auto objData = std::make_shared<jv::ObjectData>();
+		objData->type = "select";
+		objData->fields.push_back(jv::Field{"a", jv::Value::makeInt(1)});
+		jv::EvalOptions opts;
+		opts.hostNamespaces["env"].set(
+			"obj", jv::Value::makeObject(jv::Object{objData}));
+		expectErr("ns = jv { host = \"env\" }\nx = 1\n", "Composition (jv)",
+			"invalid object", __LINE__, opts);
+	}
+
+	// Limits: maxSelectArms and maxNestingDepth on select targets
+	{
+		jv::EvalOptions opts;
+		opts.limits.maxSelectArms = 2;
+		auto ok = parseOk("x = select {\n"
+						  "  when false => 1\n"
+						  "  when false => 2\n"
+						  "  else => 3\n"
+						  "}\n",
+			opts);
+		CHECK(ok.getInt("x") == 3);
+		expectErr("x = select {\n"
+				  "  when false => 1\n"
+				  "  when false => 2\n"
+				  "  when false => 3\n"
+				  "  else => 4\n"
+				  "}\n",
+			"Limit", "maximum arm count", __LINE__, opts);
+	}
+	{
+		jv::EvalOptions opts;
+		opts.limits.maxNestingDepth = 2;
+		expectErr("x = select(select(select(1) {\n"
+				  "  when 1 => 1\n  else => 0\n"
+				  "}) {\n  when 1 => 1\n  else => 0\n"
+				  "}) {\n  when 1 => 1\n  else => 0\n}\n",
+			"Limit", "nesting depth", __LINE__, opts);
+	}
+}
+
 } // namespace
 
 int main() {
@@ -943,6 +1404,11 @@ int main() {
 	testJvCompositionErrorsLimitsAndDiagnostics();
 	testObjectRegistrationAndSchemaDiagnostics();
 	testQueryApisAndTypedGetters();
+	testSelectHappyPaths();
+	testSelectNumericUnification();
+	testComparisonsAndLogicalOperators();
+	testSelectShortCircuitAndStaticErrors();
+	testSelectSyntaxKeywordsSchemasAndLimits();
 
 	if (g_failures != 0) {
 		std::cerr << g_failures << " test(s) failed.\n";

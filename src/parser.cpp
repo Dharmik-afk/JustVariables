@@ -9,13 +9,33 @@ namespace jv::detail {
 
 namespace {
 
+std::optional<CmpOp> tokenToCmpOp(Token::Kind k) noexcept {
+	switch (k) {
+	case Token::Kind::EqualEqual:
+		return CmpOp::Eq;
+	case Token::Kind::BangEqual:
+		return CmpOp::Ne;
+	case Token::Kind::Less:
+		return CmpOp::Lt;
+	case Token::Kind::LessEqual:
+		return CmpOp::Le;
+	case Token::Kind::Greater:
+		return CmpOp::Gt;
+	case Token::Kind::GreaterEqual:
+		return CmpOp::Ge;
+	default:
+		return std::nullopt;
+	}
+}
+
 class Parser {
   public:
 	Parser(const std::vector<Token> &tokens, std::string_view docName,
 		const Limits &limits, std::vector<Diagnostic> &diags, bool &truncated,
-		std::size_t initialDepth = 0)
+		std::size_t initialDepth = 0, bool inInterpolation = false)
 		: tokens_(tokens), docName_(docName), limits_(limits), diags_(diags),
-		  truncated_(truncated), depth_(initialDepth) {}
+		  truncated_(truncated), depth_(initialDepth),
+		  inInterpolation_(inInterpolation) {}
 
 	bool parseDoc(DocumentAst &out) {
 		skipNewlines();
@@ -234,12 +254,98 @@ class Parser {
 	}
 
 	std::unique_ptr<ExprAst> parseExpr(bool multiline) {
-		return parseAdditive(multiline);
+		return parseOr(multiline);
 	}
 
 	void skipExprWs(bool multiline) noexcept {
 		if (multiline)
 			skipNewlines();
+	}
+
+	const Token &probeExprToken(bool multiline) const noexcept {
+		std::size_t probe = 0;
+		if (multiline) {
+			while (peek(probe).kind == Token::Kind::Newline)
+				++probe;
+		}
+		return peek(probe);
+	}
+
+	std::unique_ptr<ExprAst> parseOr(bool multiline) {
+		auto lhs = parseAnd(multiline);
+		if (!lhs)
+			return nullptr;
+
+		for (;;) {
+			if (probeExprToken(multiline).kind != Token::Kind::PipePipe)
+				break;
+			skipExprWs(multiline);
+			const Token &opTok = advance();
+			skipExprWs(multiline);
+			auto rhs = parseAnd(multiline);
+			if (!rhs)
+				return nullptr;
+
+			auto node = std::make_unique<ExprAst>();
+			node->loc = locOf(opTok);
+			node->data =
+				BinaryLogicExprAst{LogicOp::Or, std::move(lhs), std::move(rhs)};
+			lhs = std::move(node);
+		}
+		return lhs;
+	}
+
+	std::unique_ptr<ExprAst> parseAnd(bool multiline) {
+		auto lhs = parseCmp(multiline);
+		if (!lhs)
+			return nullptr;
+
+		for (;;) {
+			if (probeExprToken(multiline).kind != Token::Kind::AmpAmp)
+				break;
+			skipExprWs(multiline);
+			const Token &opTok = advance();
+			skipExprWs(multiline);
+			auto rhs = parseCmp(multiline);
+			if (!rhs)
+				return nullptr;
+
+			auto node = std::make_unique<ExprAst>();
+			node->loc = locOf(opTok);
+			node->data = BinaryLogicExprAst{
+				LogicOp::And, std::move(lhs), std::move(rhs)};
+			lhs = std::move(node);
+		}
+		return lhs;
+	}
+
+	std::unique_ptr<ExprAst> parseCmp(bool multiline) {
+		auto lhs = parseAdditive(multiline);
+		if (!lhs)
+			return nullptr;
+
+		const auto op = tokenToCmpOp(probeExprToken(multiline).kind);
+		if (!op.has_value())
+			return lhs;
+
+		skipExprWs(multiline);
+		const Token &opTok = advance();
+		skipExprWs(multiline);
+		auto rhs = parseAdditive(multiline);
+		if (!rhs)
+			return nullptr;
+
+		const Token &afterTok = probeExprToken(multiline);
+		if (tokenToCmpOp(afterTok.kind).has_value()) {
+			addDiag("Syntax", "chained comparison operators are not allowed",
+				afterTok);
+			return nullptr;
+		}
+
+		auto node = std::make_unique<ExprAst>();
+		node->loc = locOf(opTok);
+		node->data = BinaryCmpExprAst{*op, std::move(lhs), std::move(rhs)};
+		return node;
 	}
 
 	std::unique_ptr<ExprAst> parseAdditive(bool multiline) {
@@ -248,12 +354,7 @@ class Parser {
 			return nullptr;
 
 		for (;;) {
-			std::size_t probe = 0;
-			if (multiline) {
-				while (peek(probe).kind == Token::Kind::Newline)
-					++probe;
-			}
-			const Token::Kind k = peek(probe).kind;
+			const Token::Kind k = probeExprToken(multiline).kind;
 			if (k != Token::Kind::Plus && k != Token::Kind::Minus)
 				break;
 			skipExprWs(multiline);
@@ -279,12 +380,7 @@ class Parser {
 			return nullptr;
 
 		for (;;) {
-			std::size_t probe = 0;
-			if (multiline) {
-				while (peek(probe).kind == Token::Kind::Newline)
-					++probe;
-			}
-			const Token::Kind k = peek(probe).kind;
+			const Token::Kind k = probeExprToken(multiline).kind;
 			if (k != Token::Kind::Star && k != Token::Kind::Slash &&
 				k != Token::Kind::FloorDiv && k != Token::Kind::Percent) {
 				break;
@@ -315,6 +411,18 @@ class Parser {
 	std::unique_ptr<ExprAst> parseUnary(
 		bool multiline, std::size_t unaryDepth) {
 		const Token &t = peek();
+		if (t.kind == Token::Kind::Bang) {
+			const SourceLocation opLoc = locOf(t);
+			advance();
+			skipExprWs(multiline);
+			auto rhs = parseUnary(multiline, unaryDepth + 1);
+			if (!rhs)
+				return nullptr;
+			auto node = std::make_unique<ExprAst>();
+			node->loc = opLoc;
+			node->data = UnaryNotExprAst{std::move(rhs)};
+			return node;
+		}
 		if (t.kind == Token::Kind::Plus || t.kind == Token::Kind::Minus) {
 			const char op = (t.kind == Token::Kind::Plus) ? '+' : '-';
 			const SourceLocation opLoc = locOf(t);
@@ -430,6 +538,11 @@ class Parser {
 		case Token::Kind::LBracket:
 			return parseList();
 		case Token::Kind::Ident: {
+			if (t.text == "select" &&
+				(peek(1).kind == Token::Kind::LParen ||
+					peek(1).kind == Token::Kind::LBrace)) {
+				return parseSelectExpr();
+			}
 			if (peek(1).kind == Token::Kind::LBrace)
 				return parseObject();
 			return parseReference();
@@ -464,7 +577,7 @@ class Parser {
 			}
 
 			Parser subParser(seg.interpTokens, docName_, limits_, diags_,
-				truncated_, depth_ + 1);
+				truncated_, depth_ + 1, true);
 			piece.expr = subParser.parseStandaloneSingleLineExpr();
 			if (!piece.expr)
 				return nullptr;
@@ -539,6 +652,185 @@ class Parser {
 		return node;
 	}
 
+	std::unique_ptr<ExprAst> parseSelectExpr() {
+		const Token &selectTok = advance(); // 'select'
+		if (inInterpolation_) {
+			addDiag("Syntax",
+				"select expressions are not permitted inside string "
+				"interpolation",
+				selectTok);
+			return nullptr;
+		}
+		if (!enterNesting(selectTok))
+			return nullptr;
+
+		SelectExprAst selectAst;
+		if (peek().kind == Token::Kind::LParen) {
+			advance(); // '('
+			skipNewlines();
+			selectAst.target = parseExpr(true);
+			if (!selectAst.target) {
+				leaveNesting();
+				return nullptr;
+			}
+			skipNewlines();
+			if (peek().kind != Token::Kind::RParen) {
+				addDiag("Syntax", "expected ')' after select target expression",
+					peek());
+				leaveNesting();
+				return nullptr;
+			}
+			advance(); // ')'
+		}
+
+		if (peek().kind != Token::Kind::LBrace) {
+			addDiag("Syntax", "expected '{' in select expression", peek());
+			leaveNesting();
+			return nullptr;
+		}
+		const Token &lb = advance(); // '{'
+		skipNewlines();
+
+		const bool isSwitch = (selectAst.target != nullptr);
+
+		if (peek().kind != Token::Kind::Ident || peek().text != "when") {
+			addDiag("Syntax",
+				"select expression must begin with at least one 'when' arm",
+				peek());
+			leaveNesting();
+			return nullptr;
+		}
+
+		while (peek().kind == Token::Kind::Ident && peek().text == "when") {
+			if (selectAst.arms.size() >= limits_.maxSelectArms) {
+				addDiag("Limit", "select expression exceeds maximum arm count",
+					peek());
+				leaveNesting();
+				return nullptr;
+			}
+
+			const Token &whenTok = advance(); // 'when'
+			if (peek().kind == Token::Kind::Newline || !peek().precededByWs) {
+				addDiag("Syntax",
+					"expected whitespace and expression after 'when'", peek());
+				leaveNesting();
+				return nullptr;
+			}
+
+			SelectArmAst arm;
+			arm.whenLoc = locOf(whenTok);
+
+			auto firstPat = parseExpr(false);
+			if (!firstPat) {
+				leaveNesting();
+				return nullptr;
+			}
+			arm.patterns.push_back(std::move(firstPat));
+
+			if (isSwitch) {
+				while (peek().kind == Token::Kind::Comma) {
+					advance(); // ','
+					if (arm.patterns.size() >= limits_.maxListElements) {
+						addDiag("Limit",
+							"select 'when' arm exceeds maximum pattern count",
+							peek());
+						leaveNesting();
+						return nullptr;
+					}
+					skipNewlines();
+					auto pat = parseExpr(false);
+					if (!pat) {
+						leaveNesting();
+						return nullptr;
+					}
+					arm.patterns.push_back(std::move(pat));
+				}
+			} else if (peek().kind == Token::Kind::Comma) {
+				addDiag("Syntax",
+					"comma-separated patterns are only allowed in switch-form "
+					"'select(expr)'",
+					peek());
+				leaveNesting();
+				return nullptr;
+			}
+
+			if (peek().kind != Token::Kind::FatArrow) {
+				addDiag("Syntax", "expected '=>' in 'when' arm", peek());
+				leaveNesting();
+				return nullptr;
+			}
+			advance(); // '=>'
+
+			arm.result = parseExpr(false);
+			if (!arm.result) {
+				leaveNesting();
+				return nullptr;
+			}
+			selectAst.arms.push_back(std::move(arm));
+
+			if (peek().kind != Token::Kind::Newline) {
+				addDiag("Syntax", "expected newline after 'when' arm", peek());
+				leaveNesting();
+				return nullptr;
+			}
+			skipNewlines();
+		}
+
+		if (peek().kind != Token::Kind::Ident || peek().text != "else") {
+			addDiag("Syntax", "select expression must end with an 'else' arm",
+				peek());
+			leaveNesting();
+			return nullptr;
+		}
+		const Token &elseTok = advance(); // 'else'
+		selectAst.elseLoc = locOf(elseTok);
+
+		if (peek().kind != Token::Kind::FatArrow) {
+			addDiag("Syntax", "expected '=>' after 'else'", peek());
+			leaveNesting();
+			return nullptr;
+		}
+		advance(); // '=>'
+
+		selectAst.elseResult = parseExpr(false);
+		if (!selectAst.elseResult) {
+			leaveNesting();
+			return nullptr;
+		}
+
+		if (peek().kind != Token::Kind::Newline &&
+			peek().kind != Token::Kind::RBrace) {
+			addDiag(
+				"Syntax", "expected newline or '}' after 'else' arm", peek());
+			leaveNesting();
+			return nullptr;
+		}
+		skipNewlines();
+
+		if (peek().kind != Token::Kind::RBrace) {
+			if (peek().kind == Token::Kind::Eof) {
+				addDiag("Syntax", "unclosed '{' in select expression", lb);
+			} else {
+				addDiag("Syntax",
+					"'else' must be the final arm before '}' in select "
+					"expression",
+					peek());
+			}
+			leaveNesting();
+			return nullptr;
+		}
+		advance(); // '}'
+		leaveNesting();
+
+		if (!checkNoDisallowedPostfix())
+			return nullptr;
+
+		auto node = std::make_unique<ExprAst>();
+		node->loc = locOf(selectTok);
+		node->data = std::move(selectAst);
+		return node;
+	}
+
 	std::unique_ptr<ExprAst> parseObject() {
 		const Token &typeTok = advance();
 		if (typeTok.text == "jv") {
@@ -546,6 +838,11 @@ class Parser {
 				"'jv' block is only allowed as the direct right-hand side of "
 				"a top-level declaration",
 				typeTok);
+			return nullptr;
+		}
+		if (typeTok.text == "select") {
+			addDiag(
+				"Syntax", "'select' cannot be used as an object type", typeTok);
 			return nullptr;
 		}
 
@@ -732,6 +1029,7 @@ class Parser {
 	bool &truncated_;
 	std::size_t pos_ = 0;
 	std::size_t depth_ = 0;
+	bool inInterpolation_ = false;
 };
 
 } // namespace

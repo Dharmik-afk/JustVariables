@@ -72,17 +72,51 @@ struct UnaryExprAst {
 
 enum class BinaryOp { Add, Sub, Mul, TrueDiv, FloorDiv, Mod };
 
+enum class CmpOp { Eq, Ne, Lt, Le, Gt, Ge };
+
+enum class LogicOp { And, Or };
+
 struct BinaryExprAst {
 	BinaryOp op = BinaryOp::Add;
 	std::unique_ptr<ExprAst> lhs;
 	std::unique_ptr<ExprAst> rhs;
 };
 
+struct UnaryNotExprAst {
+	std::unique_ptr<ExprAst> rhs;
+};
+
+struct BinaryCmpExprAst {
+	CmpOp op = CmpOp::Eq;
+	std::unique_ptr<ExprAst> lhs;
+	std::unique_ptr<ExprAst> rhs;
+};
+
+struct BinaryLogicExprAst {
+	LogicOp op = LogicOp::And;
+	std::unique_ptr<ExprAst> lhs;
+	std::unique_ptr<ExprAst> rhs;
+};
+
+struct SelectArmAst {
+	std::vector<std::unique_ptr<ExprAst>> patterns;
+	SourceLocation whenLoc;
+	std::unique_ptr<ExprAst> result;
+};
+
+struct SelectExprAst {
+	std::unique_ptr<ExprAst> target;
+	std::vector<SelectArmAst> arms;
+	std::unique_ptr<ExprAst> elseResult;
+	SourceLocation elseLoc;
+};
+
 struct ExprAst {
 	SourceLocation loc;
 	std::variant<IntExprAst, FloatExprAst, BoolExprAst, StrLitExprAst,
 		InterpStrExprAst, VarRefExprAst, ListExprAst, ObjectExprAst,
-		UnaryExprAst, BinaryExprAst>
+		UnaryExprAst, UnaryNotExprAst, BinaryExprAst, BinaryCmpExprAst,
+		BinaryLogicExprAst, SelectExprAst>
 		data;
 };
 

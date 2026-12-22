@@ -1,0 +1,81 @@
+# Select Expressions, Exact Comparisons, Logical Operators & Short-Circuiting
+
+env        = "staging"
+cpu_cores  = 6
+weight     = 0
+total      = 100
+items      = []
+has_items  = false
+retry_num  = -1
+
+# 1. Switch-form select with single and multiline multi-value patterns
+https_port = select(env) {
+  when "prod",
+       "staging" => 443
+  when "dev" => 8080
+  else => 3000
+}
+
+# 2. Conditional-form select with nested switch select
+workers = select {
+  when cpu_cores > 8 => 16
+  when cpu_cores > 2 => select(env) {
+    when "prod" => cpu_cores * 4
+    else => cpu_cores * 2
+  }
+  else => 2
+}
+
+# 3. Numeric unification: mixing int64 and float64 promotes any winning int64
+#    branch to float64 (here timeout_sec becomes 5.0)
+timeout_sec = select {
+  when env == "staging" => 5
+  else => 2.5
+}
+
+# 4. Exact int64 / float64 mathematical comparisons
+exact_big   = 9007199254740993 == 9007199254740992.0  # false
+exact_zero  = -0.0 == 0                                 # true
+exact_bound = 9223372036854775807 < 9223372036854775808.0  # true
+
+# 5. Short-circuit runtime guards (Phase 1 still type-checks untaken arms)
+safe_avg   = select {
+  when weight > 0 => total / weight
+  else => 0
+}
+safe_first = select {
+  when has_items => items[0]
+  else => "empty"
+}
+safe_fmt   = select {
+  when retry_num >= 0 => "{retry_num:u}"
+  else => "none"
+}
+short_and  = false && (1 / 0 == 0)
+short_or   = true || (1 / 0 == 0)
+
+# 6. Transparent scoping inside an object (select reads sibling & top-level vars)
+server = http_server {
+  env  = "dev"
+  port = select(env) {
+    when "dev" => 8081
+    else => https_port
+  }
+  tls  = port == 443 || env == "staging"
+}
+
+# 7. Contextual keywords: 'select', 'when', and 'else' remain valid identifiers
+select = 10
+when   = true
+else   = 20
+
+contextual_demo = select(select) {
+  when 10 => else
+  else => select
+}
+
+when_obj = when {
+  select = 1
+  when   = 2
+  else   = 3
+}
